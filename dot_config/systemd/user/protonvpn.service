@@ -1,0 +1,23 @@
+[Unit]
+Description=Proton VPN (flatpak, started in the tray)
+Documentation=https://protonvpn.com/support/use-linux-gui
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+Type=simple
+# --start-minimized: the window stays hidden and only the tray item appears, so
+# login does not open a VPN window on every boot. Closing the window later hides
+# it to the tray too; Quit in the tray menu exits the app.
+#
+# The app drives NetworkManager over the system bus (its flatpak has
+# org.freedesktop.NetworkManager=talk), so connections show up in nmcli and
+# survive the app being restarted.
+ExecStart=/usr/bin/flatpak run --command=protonvpn-app com.protonvpn.www --start-minimized
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target

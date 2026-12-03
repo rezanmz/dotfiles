@@ -27,10 +27,10 @@ providers:
 modelRoles:
 {{- if eq .machine "work" }}
   default: github-copilot/gpt-6.2-sol-1m:xhigh
-  slow: github-copilot/claude-opus-5.5:max
+  slow: github-copilot/claude-opus-5.5-1m:max
   smol: github-copilot/claude-haiku-5.5:medium
   vision: github-copilot/gpt-6.2-sol:high
-  plan: github-copilot/gemini-4-neon:xhigh
+  plan: github-copilot/gemini-4-neon-1m:high
   designer: github-copilot/claude-sonnet-5.5:high
   commit: github-copilot/gpt-6-luna:low
   tiny: github-copilot/gpt-6-luna:low
@@ -120,14 +120,16 @@ retry:
 {{- if eq .machine "work" }}
     # Keep the prior primary first for changed roles, then a vendor alternative.
     default:
-      - github-copilot/gpt-6.1-sol:xhigh
-      - github-copilot/claude-sonnet-5.5:xhigh
+      - github-copilot/gpt-6.1-sol-1m:xhigh
+      - github-copilot/claude-sonnet-5.5-1m:xhigh
     slow:
-      - github-copilot/gpt-6.2-sol:max
-      - github-copilot/claude-sonnet-5.5:max
+      - github-copilot/claude-opus-5.5:max
+      - github-copilot/gpt-6.2-sol-1m:max
+      - github-copilot/claude-sonnet-5.5-1m:max
     plan:
-      - github-copilot/claude-sonnet-5.5:xhigh
-      - github-copilot/claude-opus-5.5:high
+      - github-copilot/gemini-4-neon:high
+      - github-copilot/claude-sonnet-5.5-1m:xhigh
+      - github-copilot/claude-opus-5.5-1m:high
     smol:
       - github-copilot/mai-code-2-flash:low
       - github-copilot/gpt-6-luna:medium
@@ -136,18 +138,18 @@ retry:
       - github-copilot/claude-sonnet-5.5:high
     vision:
       - github-copilot/gpt-6.1-sol:high
-      - github-copilot/gemini-3.8-flash:high
+      - github-copilot/gemini-4-hydrogen:high
     designer:
-      - github-copilot/claude-sonnet-5:high
       - github-copilot/gpt-6.2-sol:high
+      - github-copilot/gemini-4-neon:high
     commit:
-      - github-copilot/gpt-5.6-luna:low
       - github-copilot/mai-code-2-flash:low
+      - github-copilot/gpt-5.4-nano:low
     tiny:
-      - github-copilot/gpt-5.6-luna:low
       - github-copilot/mai-code-2-flash:low
+      - github-copilot/gpt-5.4-nano:low
     advisor:
-      - github-copilot/grok-4.6:high
+      - github-copilot/gemini-4-hydrogen:high
       - github-copilot/gpt-6.2-sol:high
     # Preserve the work laptop's OMP v19 web search order.
     web:

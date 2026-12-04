@@ -35,6 +35,7 @@
 #   args="-ngl 99 --parallel 1 --jinja --temp 0.7 --top-p 0.95"   (llama) flags, before the port ones
 #   flags=""                                    (llama) flags, appended last
 #   mtp=0                                # llama: --spec-type draft-mtp when 1; strata: --mtp on|off
+#   mtp_n=                               (llama) --spec-draft-n-max for draft-mtp (engine default 3)
 #   draft=$HOME/models/x/dspark.gguf     (llama, optional) DSpark drafter: adds -md and draft-dspark speculation
 #   draft_n=4                            (llama) draft tokens per step (default 4)
 #   draft_kv=q4_0                        (llama) draft KV cache type (default q4_0)
@@ -154,7 +155,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; draft=""; draft_n=""; draft_kv=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; hf=""; files=""; bytes=""; fetch_dir=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -247,8 +248,11 @@ prune_it() {
   echo "      deleted"
 }
 
-# The shared omp profiles, one per `profiles=` entry: provider "local" with the recipe name as id, context and image
-# support from the recipe, plus the decision-model provider when the recipe names one.
+# The shared omp profiles, one per `profiles=` entry: provider "lm" with the recipe name as id, context and image
+# support from the recipe, plus the decision-model provider when the recipe names one.  The provider id was "local"
+# until 2026-12-04, when omp 19.4.3 turned out to drop a `local` provider outright (the id belongs to its own
+# llama.cpp discovery) — the profile then listed only the discovered `llama.cpp/<path>` and every role line pointed
+# at a model that did not exist.  "lm" is arbitrary and not reserved.
 write_profile() {
   # profiles="offline localwork" narrows or reorders this; the default is every profile this machine has, so none is
   # ever left naming an older model (a stale one advertises the wrong context and mislabels the requests).
@@ -291,7 +295,7 @@ write_one_profile() {
 # Written by \`llm $name\` — refreshed on every start, do not edit by hand.
 # Talk to it with: omp --profile $prof
 providers:
-  local:
+  lm:
     baseUrl: http://127.0.0.1:$PORT/v1
     api: openai-completions
     authHeader: true
@@ -320,9 +324,9 @@ write_roles() {
   awk -v id="$2" -v level="$3" '
     /^modelRoles:/ { print; inroles=1; next }
     inroles && /^[^[:space:]#]/ { inroles=0 }
-    inroles && /^[[:space:]]+[a-zA-Z]+:/ { sub(/:.*/, ": local/" id); print; next }
+    inroles && /^[[:space:]]+[a-zA-Z]+:/ { sub(/:.*/, ": lm/" id); print; next }
     /^enabledModels:/ { print; inen=1; next }
-    inen && /^[[:space:]]*-/ { if (!done) { print "  - local/" id; done=1 }; next }
+    inen && /^[[:space:]]*-/ { if (!done) { print "  - lm/" id; done=1 }; next }
     inen && /^[^[:space:]#]/ { inen=0 }
     /^defaultThinkingLevel:/ { print "defaultThinkingLevel: " level; seen=1; next }
     { print }
@@ -517,7 +521,10 @@ case "$engine" in
       set -- "$@" --chat-template-file "$template"
     fi
     [ -n "$mmproj" ] && set -- "$@" --mmproj "$mmproj"
-    [ "${mtp:-0}" = "1" ] && set -- "$@" --spec-type draft-mtp
+    if [ "${mtp:-0}" = "1" ]; then
+      set -- "$@" --spec-type draft-mtp
+      [ -n "$mtp_n" ] && set -- "$@" --spec-draft-n-max "$mtp_n"
+    fi
     if [ -n "$draft" ]; then
       [ -f "$draft" ] || { echo "llm: draft model not found: $draft" >&2; exit 1; }
       set -- "$@" -md "$draft" --spec-type draft-dspark -ctkd "${draft_kv:-q4_0}" -ctvd "${draft_kv:-q4_0}" --spec-draft-n-max "${draft_n:-4}"

@@ -39,6 +39,10 @@
 #   draft=$HOME/models/x/dspark.gguf     (llama, optional) DSpark drafter: adds -md and draft-dspark speculation
 #   draft_n=4                            (llama) draft tokens per step (default 4)
 #   draft_kv=q4_0                        (llama) draft KV cache type (default q4_0)
+#   loop=3                               (llama) qwen4exp recurrent depth for a patched llama.cpp: adds
+#                                        --loop N; loop_file= is the small GGUF with the loop tensors (--loop-file)
+#   loop_file=$HOME/models/looped-qwen4-loop.gguf
+#   loop_cd=                             (llama) --loop-cd W, LoopCD strength; the file's own default applies when unset
 #   engine_env="VAR=value ..."           (llama|strata) exported before the engine starts
 #   think=auto                           # llama: on|off|auto -> --reasoning.  off is for a model trained
 #                                        #   thinking-off: the template's own default is thinking on (xhigh)
@@ -155,7 +159,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; hf=""; files=""; bytes=""; fetch_dir=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -528,6 +532,15 @@ case "$engine" in
     if [ -n "$draft" ]; then
       [ -f "$draft" ] || { echo "llm: draft model not found: $draft" >&2; exit 1; }
       set -- "$@" -md "$draft" --spec-type draft-dspark -ctkd "${draft_kv:-q4_0}" -ctvd "${draft_kv:-q4_0}" --spec-draft-n-max "${draft_n:-4}"
+    fi
+    # qwen4exp recurrent depth: needs a llama.cpp built with qwen4exp-loop.patch and a loop-tensor GGUF.  MTP and the
+    # loop exclude each other in that build (the loader throws), so a recipe must not ask for both.
+    if [ -n "$loop" ]; then
+      [ -n "$loop_file" ] || { echo "llm: $cmd.conf has loop=$loop but no loop_file=" >&2; exit 1; }
+      [ -f "$loop_file" ] || { echo "llm: loop file not found: $loop_file" >&2; exit 1; }
+      if [ "${mtp:-0}" = "1" ]; then echo "llm: $cmd.conf sets loop=$loop and mtp=1; llama.cpp refuses MTP under a qwen4exp loop" >&2; exit 1; fi
+      set -- "$@" --loop-file "$loop_file" --loop "$loop"
+      if [ -n "$loop_cd" ]; then set -- "$@" --loop-cd "$loop_cd"; fi
     fi
     # think=off for a model trained thinking-off.  --reasoning off is what reaches the template: measured on
     # b12608 and b12079, the server turns it into enable_thinking=false and the prompt ends with an empty

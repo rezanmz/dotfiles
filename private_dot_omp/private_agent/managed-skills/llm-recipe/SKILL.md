@@ -1,6 +1,6 @@
 ---
 name: llm-recipe
-description: "Add or retune a local model in the llm CLI as a gated procedure: enumerate artifacts, audit provenance, budget memory and cache, prove engine eligibility, audit capabilities, keep knob discipline, verify, record the evidence, and leave nothing running."
+description: "Add or retune a local model in the llm CLI as a gated procedure: enumerate artifacts, audit provenance, sweep every engine class and approach with a candidate matrix, budget memory and cache, audit capabilities, keep knob discipline, verify, record the evidence, and leave nothing running."
 ---
 
 # Adding a model to `llm`
@@ -30,7 +30,7 @@ down. So this procedure is built out of **gates**, and a gate is only closed by 
 | gate | question | closed by |
 |---|---|---|
 | **G1 faithful** | is this artifact genuinely derived from the release, unaltered? | a provenance audit against the source of truth (step 2) |
-| **G2 reachable** | can this engine execute on *this* accelerator at all? | build config and device enumeration, not reputation (step 4) |
+| **G2 best route** | is this engine and its approach the best available here, not merely the familiar one? | a candidate matrix covering every engine class, each with an evidence-backed adopt/reject, plus an approach sweep of the winner (step 4) |
 | **G3 fits** | does it leave the desktop its reserve at the context wanted? | the engine's own measured split (step 3) |
 | **G4 comparable** | is any "better" established under like-for-like conditions? | equal placement, equal context, warm, repeated (step 6) |
 | **G5 worth it** | does it buy enough for what it costs in quality or capability? | a stated trade, and the user's decision (see Authority) |
@@ -40,27 +40,30 @@ can no longer make.
 
 ## What the user always wants (apply in this order)
 
-1. **The largest usable context** the machine affords — not the context a model card advertises.
-2. **The quality that still fits**, and no silent downgrade of it. A bigger tier is not automatically better; compare
+1. **The best route available, established fresh.** Every model gets its own engine-and-approach sweep (step 4). The
+   previous recipe's engine, the installed engine and the popular engine are candidates, never defaults, and "it starts
+   and answers" is not a verdict. Cutting the sweep short is the one shortcut this procedure does not allow.
+2. **The largest usable context** the machine affords — not the context a model card advertises.
+3. **The quality that still fits**, and no silent downgrade of it. A bigger tier is not automatically better; compare
    actual bits per weight rather than the tier label, and establish what "equal or better" means *before* accepting a
    trade that moves quality.
-3. **A machine that stays usable.** The desktop (compositor, browser, games) must keep working while the model serves.
+4. **A machine that stays usable.** The desktop (compositor, browser, games) must keep working while the model serves.
    Measured with the model loaded *and* the desktop busy — fast with the card pinned out is a failed recipe.
-4. **Resident beats spilling.** When weights do not fit the fast memory, every new prompt re-reads the working set from
+5. **Resident beats spilling.** When weights do not fit the fast memory, every new prompt re-reads the working set from
    storage. That, not token rate, is what makes a model feel wrong.
-5. **Every capability the model and runtime can give — on, and verified.** Not just text: vision, tool calling, and every
+6. **Every capability the model and runtime can give — on, and verified.** Not just text: vision, tool calling, and every
    acceleration the stack supports (step 5). Turning a capability off is a decision to state and justify, never a default
    to inherit. A capability that cannot be exercised through the deployed path must be reported as absent.
-6. **No performance claims in confs, headers, or `about=`.** Memory and capability facts only (context, sizes, tokens,
+7. **No performance claims in confs, headers, or `about=`.** Memory and capability facts only (context, sizes, tokens,
    formats, flags). Performance numbers age badly, and a config is not the place for them.
-7. **Nothing may wear the hardware out.** Reading is free; writing is not. A model that must be re-downloaded,
+8. **Nothing may wear the hardware out.** Reading is free; writing is not. A model that must be re-downloaded,
    re-exported, re-converted or re-packed per start, or a runtime that spools a cache to disk continuously, turns a
    read-only workload into sustained writes — design that out. A recurring cost is unacceptable; a one-off is fine.
-8. **Nothing is left serving, and nothing is left behind.** The job ends with the recipe on disk and the machine as the
+9. **Nothing is left serving, and nothing is left behind.** The job ends with the recipe on disk and the machine as the
    desktop expects it: no process, no port, memory returned, no client config pointing at a dead service, and no
    artifact of the investigation left unowned (step 10).
-9. **Never let two accelerator jobs overlap, and never crash the user's machine to take a measurement.** This outranks
-   finishing the job; a crashed machine answers nothing (step 0a).
+10. **Never let two accelerator jobs overlap, and never crash the user's machine to take a measurement.** This outranks
+    finishing the job; a crashed machine answers nothing (step 0a).
 
 ## Step 0 — measure the machine, now
 
@@ -155,33 +158,64 @@ sometimes "research" checkpoints. Adopting the first plausible file is how you s
 - **Only then pick the context**: the largest whose cache still leaves the reserve. Shrink the cache precision before
   cutting context.
 
-## Step 4 — choose the engine: eligibility first, then the ecosystem (gate G2)
+## Step 4 — sweep every engine class and every approach, then choose (gate G2)
 
 Several runtimes compete and the right one differs by architecture, precision format, accelerator and version. Do not
-inherit the previous recipe's engine or its flags.
+inherit the previous recipe's engine or its flags, and do not stop at the engine you already know how to run.
 
-**Eligibility is a decision procedure, not a reputation.**
+**The sweep is a deliverable, not an attitude.** G2 closes on a table, not on a feeling: one row per candidate, one
+verdict, one evidence line. A recipe written without that table records a habit, and the next session inherits it.
 
-- From the runtime's own build configuration and device enumeration, answer: does it reach *this* accelerator? A hard
+### 4a. Build the candidate list by engine class
+
+Search before enumerating: the architecture name, the distribution format and the accelerator, against release repos,
+model hubs' runtime support pages, issue trackers and forks. Then list at least one candidate per class that could
+plausibly serve *this* artifact on *this* machine; a class with no candidate still gets a row saying why.
+
+| class | covers | look at |
+|---|---|---|
+| format-native incumbent | runtimes for the artifact's own format (GGUF, safetensors, exl2, …) | the publisher's "how to run" section, the format's own support matrix |
+| vendor-optimised stack | kernels and graphs for this accelerator vendor and ISA | vendor repos, distro packages, build matrices |
+| fit/offload specialist | engines whose reason to exist is placing a model that does not fit — MoE expert offload, layer streaming, tiered memory | forks tuned for one device family, issues/PRs naming this architecture |
+| serving stack | paged-attention, tensor-parallel, batching servers for standard formats | their architecture-support matrix |
+| publisher tooling | reference scripts or an engine shipped with the release | the release repo |
+
+Open PRs, branches and forks are candidates in their own right — read their limitations section before their numbers.
+
+### 4b. Give each candidate a verdict
+
+Eligibility is a decision procedure, not a reputation:
+
+- From the runtime's own build configuration and device enumeration: does it reach *this* accelerator? A hard
   `FATAL_ERROR` on an architecture list, a language/toolkit requirement, a backend that only compiles under one vendor's
   flag — any of these disqualifies it regardless of benchmark posts, and all of them are visible in the build files.
-- Then check **kernel and precision coverage** for this artifact on this instruction set or device target, and which
-  cache formats are genuinely accepted versus silently falling back.
-- Then check whether the runtime's own flags exist for the mechanism you intend to use. A plausible engine that cannot
-  execute here, or a flag that parses and does nothing, costs more than an absent option — because it wastes a
-  measurement cycle before you notice.
-
-**Sweep the ecosystem; do not only consult the engine you already know.**
-
-- Search each candidate by the architecture's name across its **issues, pull requests, and forks**. Real support for a
-  new architecture frequently lives in an open PR, a vendor branch, or a fork tuned for one device family — invisible to
-  "check the engine I know".
-- When a fork exists, read its own limitations section before its headline numbers: which device class the fast paths
-  actually switch on for, which platform it was measured on, whether the target chip was tested at all.
+- Check **kernel and precision coverage** for *this* artifact on this instruction set or device target, and which cache
+  formats are genuinely accepted versus silently falling back.
+- Check that the flags for the mechanism you intend to use exist. A plausible engine that cannot execute here, or a flag
+  that parses and does nothing, costs more than an absent option — it wastes a measurement cycle before you notice.
+- Note where the architecture support actually lives: upstream, an open PR, a vendor branch, a fork. A fork's own
+  limitations section comes before its headline numbers: which device class its fast paths switch on for, which platform
+  it was measured on, whether the target chip was tested at all.
 - **Treat published benchmarks as claims to reproduce, not as facts.** Note the placement, precision, context and batch
   they were taken at; a headline number is only meaningful against your own run under the same shape.
-- If the answer is "nothing reaches this accelerator today", say that plainly and recite what you checked — do not
-  present a lower-tier arrangement as if it were the ceiling.
+
+Record `adopt`, or `reject:` followed by the reading or measurement that rejected it. Eligibility is necessary, never
+sufficient. If the answer is "nothing reaches this accelerator today", say that plainly and recite what you checked — do
+not present a lower-tier arrangement as if it were the ceiling.
+
+### 4c. Sweep the approaches inside the winner
+
+Then enumerate what the winning engine genuinely offers for this architecture and give each mechanism a verdict: weights
+placement and offload scheme, KV format and precision, context growth, draft/speculative decoding, kernel and
+graph-capture toggles, batching and scheduling, re-packing or mixed tiers, sampling overrides, architecture-specific
+knobs. Test what a short run can decide; reject the rest with the reason and with what would change the verdict.
+
+### 4d. Stop on coverage, not comfort
+
+The sweep ends when every class has an evidence-backed verdict and no unread lead remains that could change fit or
+speed. It does not end when something answers: a server that starts is the entry ticket to step 6, not the conclusion of
+step 4. When candidates tie, prefer the simplest stack that satisfies G3 and G4; where the choice moves quality, it is
+the user's (see Authority).
 
 Then confirm the choice by observation: which flags were accepted, what context and cache type the engine reports, what
 modalities and draft acceptance it actually has.
@@ -265,9 +299,11 @@ One file per model; `$HOME` paths; never reference another recipe's path; only k
   real and irrelevant; a fix that touches tensors your file does not carry changes nothing here. Cite the mechanism, and
   the observation that confirms it.
 - State each trade explicitly, with what justified it, and state what a later setup run would silently revert.
-- **Record the rejected routes and why.** A rejection without a recorded reason gets retried — by this session, and by
-  the next one. Attributing a buffer or a cost to the wrong owner is the same error as inventing a number; both become
-  facts in a file people trust.
+- **Record the rejected routes and why, including the engines never chosen.** The header carries step 4's matrix in
+  compressed form: one line per engine class with its verdict, the adopted engine and approach, and each mechanism
+  rejected with the number or reading behind it. A rejection without a recorded reason gets retried — by this session,
+  and by the next one. Attributing a buffer or a cost to the wrong owner is the same error as inventing a number; both
+  become facts in a file people trust.
 
 Add the optional fetch block when the publisher and byte sizes are known, so `llm fetch` works later:
 
@@ -306,7 +342,7 @@ guard that lives in the launcher cannot be forgotten at a call site. Keep engine
 
 ## Step 10 — take everything down, including what you created
 
-Preference 8. Finish with no process, no bound port, memory returned, and no client configuration pointing at a service
+Preference 9. Finish with no process, no bound port, memory returned, and no client configuration pointing at a service
 that is gone. Do this **before** reporting done.
 
 - Use the launcher's own stop path where it exists, because it verifies the port afterwards; stop anything you started

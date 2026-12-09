@@ -361,10 +361,15 @@ monitor_port() {   # $1 port
 }
 
 stop_all() {
+  # The engine=strata path starts `strata serve` directly, which `strata launch --stop` does not know about: it only
+  # stops instances launch started.  Stop the control process recorded for the port instead; its engine and vision
+  # children exit with it (SIGTERM, verified 2026-12-09: port free, VRAM back to the desktop baseline).
+  pid=$(cut -f2 "$(state_file "port-$PORT")" 2>/dev/null || true)
   "$STRATA" launch --stop >/dev/null 2>&1 || true
   pkill -x llama-server 2>/dev/null || true
+  [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
   clear_state
-  sleep 1
+  for i in $(seq 1 20); do port_busy "$PORT" || break; sleep 1; done
   port_busy "$PORT" && { echo "llm: still something on $PORT (ss -ltnp 'sport = :$PORT')" >&2; exit 1; }
   echo "llm: stopped"
 }

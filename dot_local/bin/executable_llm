@@ -527,17 +527,25 @@ fi
 
 # Third guard: a start is not the only risk — a load that keeps growing (expert arena, conversation cache) crosses the
 # OOM line minutes later.  Watch MemAvailable for as long as a model is up and stop it before the kernel's global OOM
-# killer picks victims for us.  It exits with the model, so nothing is left behind.
+# killer picks victims for us.  Detached with its own session: a watcher in `llm`'s process group died with it when
+# the command returned (2026-12-09, found unarmed after a start), which is exactly when it is needed.
 ram_watchdog() {   # $1 = pid whose lifetime bounds the watch
-  ( while kill -0 "$1" 2>/dev/null; do
-      a=$(mem_avail)
-      if [ "$a" -lt "$((REQUIRED_RAM_FLOOR_MIB / 2))" ]; then
-        echo "llm: RAM ${a} MiB left — stopping the model before the OOM killer takes the session" >&2
-        kill -TERM "$1" 2>/dev/null
+  mkdir -p "$STATE_DIR"
+  wlog=$STATE_DIR/ram-watch-$PORT.log
+  nohup setsid bash -c '
+    pid=$1; floor=$2; log=$3; port=$4
+    while kill -0 "$pid" 2>/dev/null; do
+      a=$(awk "/MemAvailable/{print int(\$2/1024)}" /proc/meminfo)
+      if [ "${a:-999999}" -lt "$floor" ]; then
+        echo "$(date -Is) RAM ${a} MiB left — stopping the model before the OOM killer takes the session" >>"$log"
+        pkill -TERM -P "$pid" 2>/dev/null
+        kill -TERM "$pid" 2>/dev/null
+        sleep 20
+        pkill -9 -f "strata.py serve.*--port $port" 2>/dev/null
         exit 0
       fi
       sleep 2
-    done ) >&2 &
+    done ' _ "$1" "$((REQUIRED_RAM_FLOOR_MIB / 2))" "$wlog" "$PORT" </dev/null >>"$wlog" 2>&1 &
 }
 
 if ! present; then

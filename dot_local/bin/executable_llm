@@ -132,6 +132,23 @@ other_model() {
   pgrep -f "$MODEL_PROCS" 2>/dev/null | wc -l
 }
 
+# Host-RAM guard.  The 2026-12-09 crash was not VRAM: a Strata pack with an 18 GB expert arena plus its conversation
+# cache took the 31 GB box under the kernel's global OOM killer, which killed strata-host, chrome and steamwebhelper
+# and lost the session.  VRAM was fine; RAM was not.  Every local model holds host RAM (mmap'd weights, an expert
+# arena, a KV/conversation cache), so a start needs headroom for the desktop (~9 GB with a browser) plus the model.
+# REQUIRED_RAM_FLOOR_MIB is what is left to the desktop *after* the model is loaded.
+REQUIRED_RAM_FLOOR_MIB=${REQUIRED_RAM_FLOOR_MIB:-4096}
+mem_avail() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+
+ram_guard() {   # $1 = a human label for the model, for the message
+  avail=$(mem_avail)
+  if [ "$avail" -lt "$REQUIRED_RAM_FLOOR_MIB" ]; then
+    echo "llm: only ${avail} MiB RAM available; a model needs ${REQUIRED_RAM_FLOOR_MIB} MiB left for the desktop." >&2
+    echo "     close something first (the 2026-12-09 OOM killed chrome and the session for exactly this)." >&2
+    exit 1
+  fi
+}
+
 usage() {
   cat <<'EOF'
 llm — run a locally hosted model in the foreground (Ctrl+C stops it).
@@ -505,7 +522,23 @@ if [ "$PRINT" = "0" ]; then
     pgrep -af "$MODEL_PROCS" | sed 's/^/     /' >&2
     exit 1
   fi
+  ram_guard "$cmd"
 fi
+
+# Third guard: a start is not the only risk — a load that keeps growing (expert arena, conversation cache) crosses the
+# OOM line minutes later.  Watch MemAvailable for as long as a model is up and stop it before the kernel's global OOM
+# killer picks victims for us.  It exits with the model, so nothing is left behind.
+ram_watchdog() {   # $1 = pid whose lifetime bounds the watch
+  ( while kill -0 "$1" 2>/dev/null; do
+      a=$(mem_avail)
+      if [ "$a" -lt "$((REQUIRED_RAM_FLOOR_MIB / 2))" ]; then
+        echo "llm: RAM ${a} MiB left — stopping the model before the OOM killer takes the session" >&2
+        kill -TERM "$1" 2>/dev/null
+        exit 0
+      fi
+      sleep 2
+    done ) >&2 &
+}
 
 if ! present; then
   if [ "$PRINT" = "1" ]; then
@@ -571,6 +604,7 @@ case "$engine" in
       record_model "$PORT" "$cmd" llama "$model"
       nohup "$@" >>"$log" 2>&1 &
       bgpid=$!
+      ram_watchdog "$bgpid"
       i=0
       while [ $i -lt 240 ]; do
         curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
@@ -585,6 +619,7 @@ case "$engine" in
     fi
     record_model "$PORT" "$cmd" llama "$model"
     echo "llm: $cmd | port $PORT | ctx $CTX | kv $KV — Ctrl+C stops it"
+    ram_watchdog $$
     exec "$@"
     ;;
   strata)
@@ -665,6 +700,7 @@ PYCONF
       log=$STATE_DIR/$cmd.log
       nohup "$STRATA" serve --profile "$CFG" --host 127.0.0.1 --port "$PORT" >>"$log" 2>&1 &
       bgpid=$!
+      ram_watchdog "$bgpid"
       i=0
       while [ $i -lt 300 ]; do
         port_busy "$PORT" && break
@@ -679,6 +715,7 @@ PYCONF
     fi
     printf '%s\t%s\t%s\t%s\n' "$cmd" "$$" strata "$model" > "$(state_file "port-$PORT")"
     echo "llm: $cmd | ctx $CTX | kv $KV | vision $vision | reserve $reserve MiB | experts $experts | port $PORT — Ctrl+C stops it"
+    ram_watchdog $$
     exec "$STRATA" serve --profile "$CFG" --host 127.0.0.1 --port "$PORT"
     ;;
   *)

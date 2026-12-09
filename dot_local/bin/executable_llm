@@ -643,9 +643,9 @@ case "$engine" in
       # model folder it accepts (2026-12-09: `strata launch --model-path` refused models/qwen4 because it holds two
       # models), and it rebuilds a pack that did not change.  A vision change still goes through setup, because it
       # rewrites the vision block's exe and mmproj.
-      python3 - "$CFG" "$CTX" "$KV" "$vision" <<'PY' || setup=1
+      python3 - "$CFG" "$CTX" "$KV" "$vision" "$PRINT" <<'PY' || setup=1
 import json, sys
-cfg, ctx, kv, vision = sys.argv[1:5]
+cfg, ctx, kv, vision, print_mode = sys.argv[1:6]
 c = json.load(open(cfg))
 args = [str(a) for a in (c.get("args") or [])]
 def val(flag):
@@ -661,7 +661,11 @@ changed = False
 for flag, want in (("--max-context", ctx), ("--kv", kv)):
     if val(flag) != want:
         setf(flag, want); changed = True
-if changed:
+if changed and print_mode == "1":
+    # --print must never mutate: a hand-edited run config (say q4_0 at 1M) is not silently reverted by a read-only
+    # command.  Say what a real start would do instead.
+    print(f"    would update {cfg}: --max-context {ctx} --kv {kv}")
+elif changed:
     c["args"] = args
     c["args_written"] = list(args)
     json.dump(c, open(cfg, "w"), indent=1)

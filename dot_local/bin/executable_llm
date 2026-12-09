@@ -638,6 +638,11 @@ case "$engine" in
     if [ ! -f "$CFG" ]; then
       setup=1
     else
+      # --max-context and --kv are pure engine arguments, not pack properties, so a recipe that changes them is
+      # written straight into the run config.  Routing that through setup is wrong twice over: the setup run needs a
+      # model folder it accepts (2026-12-09: `strata launch --model-path` refused models/qwen4 because it holds two
+      # models), and it rebuilds a pack that did not change.  A vision change still goes through setup, because it
+      # rewrites the vision block's exe and mmproj.
       python3 - "$CFG" "$CTX" "$KV" "$vision" <<'PY' || setup=1
 import json, sys
 cfg, ctx, kv, vision = sys.argv[1:5]
@@ -645,9 +650,22 @@ c = json.load(open(cfg))
 args = [str(a) for a in (c.get("args") or [])]
 def val(flag):
     return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
-ok = (val("--max-context") == ctx and val("--kv") == kv
-      and bool((c.get("vision") or {}).get("gpu")) == (vision == "gpu"))
-sys.exit(0 if ok else 1)
+def setf(flag, v):
+    if flag in args:
+        i = args.index(flag)
+        if i + 1 < len(args) and not str(args[i + 1]).startswith("--"): args[i + 1] = v
+        else: args.insert(i + 1, v)
+    else:
+        args.extend([flag, v])
+changed = False
+for flag, want in (("--max-context", ctx), ("--kv", kv)):
+    if val(flag) != want:
+        setf(flag, want); changed = True
+if changed:
+    c["args"] = args
+    c["args_written"] = list(args)
+    json.dump(c, open(cfg, "w"), indent=1)
+sys.exit(0 if bool((c.get("vision") or {}).get("gpu")) == (vision == "gpu") else 1)
 PY
     fi
     if [ "$PRINT" = "1" ]; then

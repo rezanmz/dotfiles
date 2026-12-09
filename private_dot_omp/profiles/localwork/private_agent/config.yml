@@ -38,19 +38,19 @@ providers:
   - mojeek
   - public
 modelRoles:
-  default: local/pi27
-  slow: local/*
-  smol: local/*
-  vision: local/*
-  plan: local/*
-  designer: local/*
-  commit: local/*
-  tiny: local/*
-  task: local/*
-  advisor: local/*
-  judge: local/*
-  widget: local/*
-  memory: local/*
+  default: lm/qwen4-uncensored
+  slow: lm/qwen4-uncensored
+  smol: lm/qwen4-uncensored
+  vision: lm/qwen4-uncensored
+  plan: lm/qwen4-uncensored
+  designer: lm/qwen4-uncensored
+  commit: lm/qwen4-uncensored
+  tiny: lm/qwen4-uncensored
+  task: lm/qwen4-uncensored
+  advisor: lm/qwen4-uncensored
+  judge: lm/qwen4-uncensored
+  widget: lm/qwen4-uncensored
+  memory: lm/qwen4-uncensored
 advisor:
   enabled: true
   reviewMode: agent-end
@@ -138,7 +138,7 @@ statusLine:
 update:
   auto: true
 enabledModels:
-- local/*
+  - lm/qwen4-uncensored
 disabledProviders:
 - 9router
 - openrouter

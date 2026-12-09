@@ -333,7 +333,10 @@ guard that lives in the launcher cannot be forgotten at a call site. Keep engine
 - **Read paths from the source, not from memory.** When a claim is about a file existing, being gone, or holding a value,
   look at the exact path the code uses. A wrong path produces a confident, false statement.
 - Prove the wear profile per step 7, and prove free memory with the desktop busy; if the driver evicts the model or the
-  desktop stutters, raise the runtime's reserve or lower context before declaring it comfortable.
+  desktop stutters, raise the runtime's reserve or lower context before declaring it comfortable. Read free VRAM right
+  after the server reports ready and require **≥2 GiB** on a card that drives the desktop — 500 MiB was the guidance
+  until 2026-12-09, when a 652 MiB margin made amdgpu fail to pin the compositor framebuffer (`-ENOMEM`) and forced a
+  reboot. A runtime's 512/700 MiB default reserve is a bug, not a default.
 - Never dispatch window actions with an unconfirmed selector — the compositor falls back to the active window and closes
   the wrong one.
 - Track it: `chezmoi apply --force`, then commit and push in the chezmoi source with a one-line, area-prefixed message.

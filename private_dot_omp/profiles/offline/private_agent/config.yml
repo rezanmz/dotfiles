@@ -14,21 +14,21 @@
 # every local model: the higher tiers cost minutes per model call at this machine's decode rate.  A recipe that wants
 # a different level for its own model sets thinking= rather than changing this line, because it is shared.
 modelRoles:
-  default: local/pi27
-  smol: local/*
-  slow: local/*
-  vision: local/*
-  plan: local/*
-  designer: local/*
-  commit: local/*
-  tiny: local/*
-  task: local/*
-  advisor: local/*
-  judge: local/*
-  widget: local/*
-  memory: local/*
+  default: lm/qwen4-uncensored
+  smol: lm/qwen4-uncensored
+  slow: lm/qwen4-uncensored
+  vision: lm/qwen4-uncensored
+  plan: lm/qwen4-uncensored
+  designer: lm/qwen4-uncensored
+  commit: lm/qwen4-uncensored
+  tiny: lm/qwen4-uncensored
+  task: lm/qwen4-uncensored
+  advisor: lm/qwen4-uncensored
+  judge: lm/qwen4-uncensored
+  widget: lm/qwen4-uncensored
+  memory: lm/qwen4-uncensored
 enabledModels:
-  - local/*
+  - lm/qwen4-uncensored
 retry:
   modelFallback: false
   fallbackChains: {}

@@ -18,7 +18,8 @@ import qs
 // a count is zero, orange once it has something to report.
 //
 // Hovering rests the pointer on the module for a moment and lists what is
-// pending below the bar, five per source with a "+N more" line, so a long
+// pending below the bar: the two sources side by side, repositories on the left
+// and the AUR on the right, five rows each with a "+N more" line, so a long
 // upgrade list stays a tooltip and not a wall. The list is the same text the
 // counts were parsed from (see UpdatesState).
 BarItem {
@@ -146,7 +147,11 @@ BarItem {
             anchors.left: true
             margins.top: Theme.barHeight + Theme.margin
             margins.left: Math.max(Theme.margin, Math.min(root.tipAnchorX - root.monitorX - tip.implicitWidth / 2, root.monitorWidth - tip.implicitWidth - Theme.margin))
-            implicitWidth: Theme.panelWidth
+            // Two columns need more room than one panel's width: at
+            // Theme.panelWidth a name would elide after a dozen characters.
+            // With nothing pending there are no columns to split, so the card
+            // shrinks to the one line it holds.
+            implicitWidth: UpdatesState.total === 0 ? 180 : 480
             implicitHeight: body.implicitHeight + Theme.panelPadding * 2
             color: "transparent"
             exclusiveZone: -1
@@ -206,16 +211,41 @@ BarItem {
                         font.pixelSize: Theme.fontSizeSmall
                     }
 
-                    Section {
-                        visible: UpdatesState.repoCount > 0
-                        title: "Repositories · " + UpdatesState.repoCount
-                        entries: UpdatesState.repoUpdates
-                    }
+                    // Two halves, one per source, split by a hairline: the
+                    // reader compares "what the repo has" against "what the AUR
+                    // has" without reading two stacked blocks.
+                    Row {
+                        id: columns
 
-                    Section {
-                        visible: UpdatesState.aurCount > 0
-                        title: "AUR · " + UpdatesState.aurCount
-                        entries: UpdatesState.aurUpdates
+                        visible: UpdatesState.total > 0
+                        width: body.width
+                        spacing: 12
+
+                        readonly property real columnWidth: (columns.width - divider.width - columns.spacing * 2) / 2
+
+                        Section {
+                            id: repoSection
+
+                            width: columns.columnWidth
+                            title: "Repositories · " + UpdatesState.repoCount
+                            entries: UpdatesState.repoUpdates
+                        }
+
+                        Rectangle {
+                            id: divider
+
+                            width: 1
+                            height: Math.max(repoSection.implicitHeight, aurSection.implicitHeight)
+                            color: Theme.alpha(Theme.comment, 0.3)
+                        }
+
+                        Section {
+                            id: aurSection
+
+                            width: columns.columnWidth
+                            title: "AUR · " + UpdatesState.aurCount
+                            entries: UpdatesState.aurUpdates
+                        }
                     }
                 }
             }
@@ -223,7 +253,8 @@ BarItem {
     }
 
     // One source's list: a title with the full count, then at most five rows
-    // (two sections, ten rows) and how many were left out.
+    // (two columns, ten rows) and how many were left out. An empty source says
+    // so under its title instead of leaving a blank half.
     component Section: Column {
         id: section
 
@@ -232,7 +263,6 @@ BarItem {
 
         readonly property int cap: 5
 
-        width: parent ? parent.width : 0
         spacing: 4
 
         Text {
@@ -241,6 +271,14 @@ BarItem {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSizeSmall
             font.letterSpacing: 0.3
+        }
+
+        Text {
+            visible: section.entries.length === 0
+            text: "Up to date"
+            color: Theme.alpha(Theme.comment, 0.8)
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontSizeSmall
         }
 
         Repeater {
@@ -257,7 +295,7 @@ BarItem {
 
                     anchors.left: parent.left
                     anchors.verticalCenter: parent.verticalCenter
-                    width: Math.max(0, parent.width - versionText.width - 12)
+                    width: Math.max(0, parent.width - versionText.width - 8)
                     text: section.entries[index].name
                     color: Theme.fg
                     elide: Text.ElideRight

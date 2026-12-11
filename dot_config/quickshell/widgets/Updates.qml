@@ -5,10 +5,10 @@ import Quickshell
 // Pending package updates: the official repositories and the AUR, as two
 // counts on one module.
 //
-// Only the sources with something pending are drawn, and the module is hidden
-// entirely while both are zero: a machine that is up to date has nothing to say,
-// and a permanent "0" in the cluster spends space on the normal case (the same
-// rule as the drives icon). It appears on its own when an update lands.
+// Always drawn, zeros included: it is a readout the user checks, so "0" is an
+// answer ("nothing to install"), not an absence to hide -- and a module that
+// disappears makes the same bar look different from one poll to the next.
+// Muted while a count is zero, orange once it has something to report.
 //
 // U+F303 is the Arch brand mark (the repository count); the AUR count carries
 // its name because the AUR has no mark of its own. Orange is the bar's
@@ -16,7 +16,6 @@ import Quickshell
 BarItem {
     id: root
 
-    visible: UpdatesState.total > 0
     separator: true
     interactive: false
 
@@ -30,17 +29,15 @@ BarItem {
         height: childrenRect.height
 
         Text {
-            visible: UpdatesState.repoCount > 0
             text: root.archGlyph + " " + UpdatesState.repoCount
-            color: Theme.orange
+            color: UpdatesState.repoCount > 0 ? Theme.orange : Theme.comment
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSize
         }
 
         Text {
-            visible: UpdatesState.aurCount > 0
             text: "AUR " + UpdatesState.aurCount
-            color: Theme.orange
+            color: UpdatesState.aurCount > 0 ? Theme.orange : Theme.comment
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSize
         }

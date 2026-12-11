@@ -26,33 +26,51 @@ import Quickshell.Io
 Singleton {
     id: root
 
-    property int repoCount: 0
-    property int aurCount: 0
+    // The pending upgrades themselves, one { name, version } per line: the
+    // counts below derive from them so the bar and the hover list cannot
+    // disagree about what is pending.
+    property var repoUpdates: []
+    property var aurUpdates: []
 
+    readonly property int repoCount: repoUpdates.length
+    readonly property int aurCount: aurUpdates.length
     readonly property int total: repoCount + aurCount
 
-    // One upgrade per line; neither tool prints anything else.
-    function countLines(text: string): int {
-        let n = 0;
+    // Upgrade lines are "core/pkg 1.0-1 -> 1.1-1" and, for the AUR,
+    // "pkg 1.0-1 -> 1.1-1". The repository prefix is dropped (the source is
+    // already the section heading) and the new version is what the reader needs.
+    function parse(text: string): var {
+        const out = [];
         for (const line of text.split("\n")) {
-            if (line.trim() !== "")
-                n++;
+            const trimmed = line.trim();
+            if (trimmed === "")
+                continue;
+            const arrow = trimmed.indexOf(" -> ");
+            const left = arrow >= 0 ? trimmed.slice(0, arrow).trim() : trimmed;
+            const version = arrow >= 0 ? trimmed.slice(arrow + 4).trim() : "";
+            const space = left.indexOf(" ");
+            const full = space >= 0 ? left.slice(0, space) : left;
+            const slash = full.lastIndexOf("/");
+            out.push({
+                "name": slash >= 0 ? full.slice(slash + 1) : full,
+                "version": version
+            });
         }
-        return n;
+        return out;
     }
 
     function applyRepo(exitCode: int, out: string): void {
         if (exitCode === 0)
-            root.repoCount = root.countLines(out);
+            root.repoUpdates = root.parse(out);
         else if (exitCode === 2)
-            root.repoCount = 0;
+            root.repoUpdates = [];
     }
 
     function applyAur(exitCode: int, out: string, err: string): void {
         if (exitCode === 0)
-            root.aurCount = root.countLines(out);
+            root.aurUpdates = root.parse(out);
         else if (exitCode === 1 && err.trim() === "")
-            root.aurCount = 0;
+            root.aurUpdates = [];
     }
 
     Process {

@@ -131,9 +131,12 @@ PanelWindow {
 
         // Pending upgrades, from the repositories and the AUR: unlike the two
         // counts below it, this one is not a measurement of the machine but a
-        // task waiting for it, so it sits before the load/temperature group and
-        // appears only when it has something to say (see widgets/Updates.qml).
-        Updates {}
+        // task waiting for it, so it sits before the load/temperature group.
+        // Always drawn (zeros included) and hoverable for the list; the screen
+        // is passed because the tooltip is a window of its own.
+        Updates {
+            barScreen: bar.modelData
+        }
         // Same-panel readouts are grouped under one BarItem: one hover pill,
         // one click target, one highlight. The readouts inside are plain items
         // (no hover, no click, no panel of their own); the Row is sized from its

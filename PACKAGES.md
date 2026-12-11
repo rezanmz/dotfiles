@@ -6,6 +6,8 @@
 # xdg-desktop-portal-hyprland, quickshell, wl-clipboard,
 # wl-clip-persist, cliphist, grim, slurp, satty, yazi,
 # udisks2, exfatprogs (udisks2 formats exFAT with it)
+# pacman-contrib            (checkupdates: the bar's repository-update count;
+#                            the AUR count comes from paru's -Qua query)
 # Replaced by quickshell (bar, notifications, launcher) and removed: waybar,
 # dunst, anyrun (AUR). Their units are still masked, so a stray reinstall cannot
 # bring them back on login.

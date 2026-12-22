@@ -127,7 +127,7 @@ human() { numfmt --to=iec "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
 # Match every local-inference binary, not just the server: a benchmark (llama-perplexity, llama-bench, llama-cli) or a
 # stratum daemon holds the same VRAM and must count.  A pattern of 'llama-server' alone missed a running perplexity and
 # let a second model start on top of it (2026-11-21, second crash).
-MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata serve'
+MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata-nemochonk|strata serve'
 other_model() {
   pgrep -f "$MODEL_PROCS" 2>/dev/null | wc -l
 }
@@ -176,7 +176,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; hf=""; files=""; bytes=""; fetch_dir=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -384,6 +384,7 @@ stop_all() {
   pid=$(cut -f2 "$(state_file "port-$PORT")" 2>/dev/null || true)
   "$STRATA" launch --stop >/dev/null 2>&1 || true
   pkill -x llama-server 2>/dev/null || true
+  pkill -x strata-nemochonk 2>/dev/null || true
   [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
   clear_state
   for i in $(seq 1 20); do port_busy "$PORT" || break; sleep 1; done
@@ -657,31 +658,56 @@ def setf(flag, v):
         else: args.insert(i + 1, v)
     else:
         args.extend([flag, v])
+vision = str(vision).strip().lower()
+pack = str(c.get("arch") or "").lower() == "nemochonk" and any(a.lower().endswith(".strata") for a in args)
 changed = False
-for flag, want in (("--max-context", ctx), ("--kv", kv)):
-    if val(flag) != want:
-        setf(flag, want); changed = True
+if pack:
+    # The ncx pack engine takes --ctx (not --max-context); its KV format is chosen by the engine (no --kv).
+    if val("--ctx") != ctx:
+        setf("--ctx", ctx); changed = True
+    want_vision = vision not in ("off", "no", "none", "")
+    has_vision = bool(c.get("nemochonk_vision")) and "--vision" in args
+    dev = str(c.get("nemochonk_vision_device") or "").strip().lower()
+    if (want_vision != has_vision) or (want_vision and vision in ("cpu", "gpu") and dev != vision):
+        sys.exit(1)                                  # setup adds or removes the Vision shard/device
+else:
+    for flag, want in (("--max-context", ctx), ("--kv", kv)):
+        if val(flag) != want:
+            setf(flag, want); changed = True
+    if bool((c.get("vision") or {}).get("gpu")) != (vision == "gpu"):
+        sys.exit(1)
 if changed and print_mode == "1":
     # --print must never mutate: a hand-edited run config (say q4_0 at 1M) is not silently reverted by a read-only
     # command.  Say what a real start would do instead.
-    print(f"    would update {cfg}: --max-context {ctx} --kv {kv}")
+    print(f"    would update {cfg}: " + (f"--ctx {ctx}" if pack else f"--max-context {ctx} --kv {kv}"))
 elif changed:
     c["args"] = args
     c["args_written"] = list(args)
     json.dump(c, open(cfg, "w"), indent=1)
-sys.exit(0 if bool((c.get("vision") or {}).get("gpu")) == (vision == "gpu") else 1)
+sys.exit(0)
 PY
     fi
     if [ "$PRINT" = "1" ]; then
       echo "llm: $cmd | strata | ctx $CTX | kv $KV | vision $vision | reserve ${reserve} MiB | experts $experts | config $strata_config"
-      [ "$setup" = "1" ] && echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+      if [ "$setup" = "1" ]; then
+        if [ -n "$strata_family" ]; then
+          echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --vram-reserve-mib $reserve --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+        else
+          echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+        fi
+      fi
       echo "    then: $STRATA serve --profile $CFG --host 127.0.0.1 --port $PORT"
       exit 0
     fi
     if [ "$setup" = "1" ]; then
       echo "llm: preparing $cmd for ctx $CTX / kv $KV / reserve $reserve MiB / vision $vision (a pack is built once)"
-      set -- --model-path "$model" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
-             --port "$PORT" --set "vram-reserve-mib=$reserve" --set STRATA_PREFILL_CPU_SHARE=auto --no-tui --yes
+      if [ -n "$strata_family" ]; then
+        set -- --family "$strata_family" --model "$strata_build" --context "$CTX" --vision "$vision" --parallel 1 \
+               --port "$PORT" --vram-reserve-mib "$reserve" --no-tui --yes
+      else
+        set -- --model-path "$model" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
+               --port "$PORT" --set "vram-reserve-mib=$reserve" --set STRATA_PREFILL_CPU_SHARE=auto --no-tui --yes
+      fi
       [ "$mtp" = "1" ] && set -- "$@" --mtp on || set -- "$@" --mtp off
       "$STRATA" launch "$@" >/dev/null
       "$STRATA" launch --stop >/dev/null 2>&1 || true

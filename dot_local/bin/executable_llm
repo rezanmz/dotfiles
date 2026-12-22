@@ -29,6 +29,8 @@
 #   model=$HOME/models/x/model.gguf      # llama: a .gguf; strata: the shard folder
 #   ctx=32768                            # llama: -c; strata: --max-context
 #   kv=q4_0                              # llama: -ctk/-ctv; strata: --kv
+#   kv_swa=q8_0                          (strata glimmer) --kv-swa
+#   prefill_chunk=512                    (strata glimmer) --prefill-chunk
 #   llama_dir=$HOME/.local/opt/llama-b12079   (llama) where llama-server lives
 #   template=$HOME/models/x/tpl.jinja          (llama, optional) --chat-template-file
 #   mmproj=$HOME/models/x/mmproj.gguf          (llama, optional) --mmproj; also turns on image input in the profile
@@ -127,7 +129,7 @@ human() { numfmt --to=iec "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
 # Match every local-inference binary, not just the server: a benchmark (llama-perplexity, llama-bench, llama-cli) or a
 # stratum daemon holds the same VRAM and must count.  A pattern of 'llama-server' alone missed a running perplexity and
 # let a second model start on top of it (2026-11-21, second crash).
-MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata-nemochonk|strata serve'
+MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata-nemochonk|strata-glimmer|strata serve'
 other_model() {
   pgrep -f "$MODEL_PROCS" 2>/dev/null | wc -l
 }
@@ -176,7 +178,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; kv_swa=""; prefill_chunk=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; hf=""; files=""; bytes=""; fetch_dir=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -385,6 +387,7 @@ stop_all() {
   "$STRATA" launch --stop >/dev/null 2>&1 || true
   pkill -x llama-server 2>/dev/null || true
   pkill -x strata-nemochonk 2>/dev/null || true
+  pkill -x strata-glimmer 2>/dev/null || true
   [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
   clear_state
   for i in $(seq 1 20); do port_busy "$PORT" || break; sleep 1; done
@@ -644,9 +647,9 @@ case "$engine" in
       # model folder it accepts (2026-12-09: `strata launch --model-path` refused models/qwen4 because it holds two
       # models), and it rebuilds a pack that did not change.  A vision change still goes through setup, because it
       # rewrites the vision block's exe and mmproj.
-      python3 - "$CFG" "$CTX" "$KV" "$vision" "$PRINT" <<'PY' || setup=1
+      python3 - "$CFG" "$CTX" "$KV" "$vision" "$PRINT" "$kv_swa" "$prefill_chunk" "$mtp" <<'PY' || setup=1
 import json, sys
-cfg, ctx, kv, vision, print_mode = sys.argv[1:6]
+cfg, ctx, kv, vision, print_mode, kv_swa, prefill_chunk, mtp = sys.argv[1:9]
 c = json.load(open(cfg))
 args = [str(a) for a in (c.get("args") or [])]
 def val(flag):
@@ -659,7 +662,9 @@ def setf(flag, v):
     else:
         args.extend([flag, v])
 vision = str(vision).strip().lower()
-pack = str(c.get("arch") or "").lower() == "nemochonk" and any(a.lower().endswith(".strata") for a in args)
+arch = str(c.get("arch") or "").lower()
+glimmer = arch == "muse-glimmer" or str(c.get("family") or "").lower() == "glimmer"
+pack = arch == "nemochonk" and any(a.lower().endswith(".strata") for a in args)
 changed = False
 if pack:
     # The ncx pack engine takes --ctx (not --max-context); its KV format is chosen by the engine (no --kv).
@@ -670,6 +675,31 @@ if pack:
     dev = str(c.get("nemochonk_vision_device") or "").strip().lower()
     if (want_vision != has_vision) or (want_vision and vision in ("cpu", "gpu") and dev != vision):
         sys.exit(1)                                  # setup adds or removes the Vision shard/device
+elif glimmer:
+    # Glimmer runs one GGUF (not a shard set): --ctx, --kv, --kv-swa, --prefill-chunk, --draft and the
+    # vision projector are plain engine arguments.  A vision/device change still needs setup.
+    if val("--ctx") != ctx:
+        setf("--ctx", ctx); changed = True
+    if val("--kv") != kv:
+        setf("--kv", kv); changed = True
+    if kv_swa and val("--kv-swa") != kv_swa:
+        setf("--kv-swa", kv_swa); changed = True
+    if prefill_chunk and val("--prefill-chunk") != prefill_chunk:
+        setf("--prefill-chunk", prefill_chunk); changed = True
+    want_vision = vision not in ("off", "no", "none", "")
+    has_vision = bool(c.get("glimmer_mmproj")) and "--mmproj" in args
+    dev = str(c.get("glimmer_vision_device") or "").strip().lower()
+    if (want_vision != has_vision) or (want_vision and vision in ("cpu", "gpu") and dev != vision):
+        sys.exit(1)
+    if str(mtp) == "1" and "--draft" not in args:
+        if c.get("glimmer_draft"):
+            args.extend(["--draft", str(c["glimmer_draft"])]); changed = True
+        else:
+            sys.exit(1)
+    elif str(mtp) != "1" and "--draft" in args:
+        i = args.index("--draft")
+        del args[i:i + (2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1)]
+        changed = True
 else:
     for flag, want in (("--max-context", ctx), ("--kv", kv)):
         if val(flag) != want:
@@ -679,7 +709,14 @@ else:
 if changed and print_mode == "1":
     # --print must never mutate: a hand-edited run config (say q4_0 at 1M) is not silently reverted by a read-only
     # command.  Say what a real start would do instead.
-    print(f"    would update {cfg}: " + (f"--ctx {ctx}" if pack else f"--max-context {ctx} --kv {kv}"))
+    if glimmer:
+        what = " ".join(f"{f} {v}" for f, v in (("--ctx", ctx), ("--kv", kv), ("--kv-swa", kv_swa),
+                                                ("--prefill-chunk", prefill_chunk)) if v)
+    elif pack:
+        what = f"--ctx {ctx}"
+    else:
+        what = f"--max-context {ctx} --kv {kv}"
+    print(f"    would update {cfg}: {what}")
 elif changed:
     c["args"] = args
     c["args_written"] = list(args)
@@ -688,10 +725,18 @@ sys.exit(0)
 PY
     fi
     if [ "$PRINT" = "1" ]; then
-      echo "llm: $cmd | strata | ctx $CTX | kv $KV | vision $vision | reserve ${reserve} MiB | experts $experts | config $strata_config"
+      if [ -n "$kv_swa" ] || [ -n "$prefill_chunk" ]; then
+        echo "llm: $cmd | strata | ctx $CTX | kv $KV | kv-swa ${kv_swa:-auto} | chunk ${prefill_chunk:-auto} | vision $vision | mtp $mtp | config $strata_config"
+      else
+        echo "llm: $cmd | strata | ctx $CTX | kv $KV | vision $vision | reserve ${reserve} MiB | experts $experts | config $strata_config"
+      fi
       if [ "$setup" = "1" ]; then
         if [ -n "$strata_family" ]; then
-          echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --vram-reserve-mib $reserve --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+          if [ "$strata_family" = "glimmer" ]; then
+            echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --port $PORT --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+          else
+            echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --vram-reserve-mib $reserve --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+          fi
         else
           echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
         fi
@@ -702,8 +747,13 @@ PY
     if [ "$setup" = "1" ]; then
       echo "llm: preparing $cmd for ctx $CTX / kv $KV / reserve $reserve MiB / vision $vision (a pack is built once)"
       if [ -n "$strata_family" ]; then
-        set -- --family "$strata_family" --model "$strata_build" --context "$CTX" --vision "$vision" --parallel 1 \
-               --port "$PORT" --vram-reserve-mib "$reserve" --no-tui --yes
+        if [ "$strata_family" = "glimmer" ]; then
+          set -- --family "$strata_family" --model "$strata_build" --context "$CTX" --vision "$vision" --parallel 1 \
+                 --port "$PORT" --no-tui --yes
+        else
+          set -- --family "$strata_family" --model "$strata_build" --context "$CTX" --vision "$vision" --parallel 1 \
+                 --port "$PORT" --vram-reserve-mib "$reserve" --no-tui --yes
+        fi
       else
         set -- --model-path "$model" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
                --port "$PORT" --set "vram-reserve-mib=$reserve" --set STRATA_PREFILL_CPU_SHARE=auto --no-tui --yes
@@ -720,9 +770,9 @@ PY
     # answers over it.  Both go into user_args too: every serve, setup run and app start merges those over args, so a
     # later setup cannot undo them.  The mode is renamed in place rather than added, because a config holding both
     # --resident-experts and --mmap-experts runs the resident one.
-    python3 - "$CFG" "$reserve" "$experts" <<'PYCONF'
+    python3 - "$CFG" "$reserve" "$experts" "$CTX" "$KV" "$kv_swa" "$prefill_chunk" "$vision" "$mtp" <<'PYCONF'
 import json, sys
-path, reserve, experts = sys.argv[1:4]
+path, reserve, experts, ctx, kv, kv_swa, prefill_chunk, vision, mtp = sys.argv[1:10]
 def _groups(argv):
     """An argument list as groups: a flag and the values after it (--flag VALUE), so a group can be replaced whole."""
     out = []
@@ -733,6 +783,30 @@ def _groups(argv):
             out[-1].append(str(a))
     return out
 cfg = json.load(open(path))
+if str(cfg.get("arch") or "").lower() == "muse-glimmer" or str(cfg.get("family") or "").lower() == "glimmer":
+    # Glimmer: no VRAM reserve or expert flags; write the recipe's KV/chunk/draft straight into args.
+    args = [str(a) for a in (cfg.get("args") or [])]
+    def setf(flag, v):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"): args[i + 1] = v
+            else: args.insert(i + 1, v)
+        else:
+            args.extend([flag, v])
+    if ctx: setf("--ctx", ctx)
+    if kv: setf("--kv", kv)
+    if kv_swa: setf("--kv-swa", kv_swa)
+    if prefill_chunk: setf("--prefill-chunk", prefill_chunk)
+    if str(mtp) == "1":
+        if "--draft" not in args and cfg.get("glimmer_draft"):
+            args.extend(["--draft", str(cfg["glimmer_draft"])])
+    elif "--draft" in args:
+        i = args.index("--draft")
+        del args[i:i + (2 if i + 1 < len(args) and not str(args[i + 1]).startswith("--") else 1)]
+    cfg["args"] = args
+    cfg["args_written"] = list(args)
+    json.dump(cfg, open(path, "w"), indent=1)
+    sys.exit(0)
 args = [str(a) for a in (cfg.get("args") or [])]
 if "--vram-reserve-mib" in args:
     args[args.index("--vram-reserve-mib") + 1] = reserve

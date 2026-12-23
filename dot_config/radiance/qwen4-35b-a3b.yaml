@@ -9,6 +9,7 @@ memory:
 cards: [0]
 models:
   qwen4-35b-a3b:
+    aliases: [qwen4]
     model: /models/qwen4-35b-a3b-iq3r-s-v4-df2-1215.rad
     tp: 1
     max-model-len: 524288

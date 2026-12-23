@@ -62,11 +62,20 @@
 #                                        and falls back to the file cache anyway).  Written into the run config as
 #                                        --mmap-experts/--resident-experts, replacing whichever is there.
 #   strata_config=strata-q2_0.json       (strata) the run config Strata keeps for this model, in install/
+#   strata_label=                       (strata) --custom-label for `strata launch --model-path`; makes setup write
+#                                        strata-<family>-custom-<slug>.json (match it with strata_config=)
 #   profiles="offline localwork"         omp profiles to rewrite on start (default: offline localwork)
 #   hf=ORG/REPO                          where the files come from (Hugging Face), optional
 #   files="Q2_0/shard-00001-of-00002.gguf Q2_0/shard-00002-of-00002.gguf"   paths inside the repo
 #   bytes="38021379872 28800138432"      expected sizes, checked after the download
+#   extra_hf=ORG/REPO                    second HF source for files this recipe links to (optional)
+#   extra_files="path ..."               paths inside extra_hf
+#   extra_bytes="size ..."               expected sizes for extra_files
+#   extra_dir=$HOME/models/y             where extra_files land (default: fetch_dir)
+#   links="target=>name ..."             symlink fetch_dir/name -> target after fetch (target must exist)
 #   fetch_dir=$HOME/models/x             where files/ land (default: model's folder, or its dirname)
+#   radiance_image=stilldeadcode/radiance:2.13.0  (radiance) Docker image to run
+#   radiance_config=$HOME/.config/radiance/x.yaml (radiance) YAML mounted at /cfg.yaml (model paths /models/<name>)
 #
 # Flags that override the recipe: --ctx N|128k, --port N, --kv FMT, --model PATH, --print, --yes.
 set -e
@@ -130,7 +139,7 @@ human() { numfmt --to=iec "${1:-0}" 2>/dev/null || echo "${1:-0}B"; }
 # Match every local-inference binary, not just the server: a benchmark (llama-perplexity, llama-bench, llama-cli) or a
 # stratum daemon holds the same VRAM and must count.  A pattern of 'llama-server' alone missed a running perplexity and
 # let a second model start on top of it (2026-11-21, second crash).
-MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata-nemochonk|strata-glimmer|strata serve'
+MODEL_PROCS='llama-server|llama-perplexity|llama-bench|llama-cli|llama-quantize|strata-nemochonk|strata-glimmer|strata serve|radiance --config'
 other_model() {
   pgrep -f "$MODEL_PROCS" 2>/dev/null | wc -l
 }
@@ -179,7 +188,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; kv_swa=""; prefill_chunk=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; drafting=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; kv_swa=""; prefill_chunk=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_label=""; strata_family=""; strata_build=""; drafting=""; hf=""; files=""; bytes=""; extra_hf=""; extra_files=""; extra_bytes=""; extra_dir=""; links=""; fetch_dir=""; radiance_image=""; radiance_config=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -189,14 +198,29 @@ load() {
   : "${engine:?llm: $1.conf has no engine}"
   case "$engine" in
     strata) fetch_dir=${fetch_dir:-$model} ;;
-    llama)  fetch_dir=${fetch_dir:-$(dirname "$model")} ;;
+    llama|radiance) fetch_dir=${fetch_dir:-$(dirname "$model")} ;;
   esac
 }
 
 # is the recipe's model on disk?  (llama: the .gguf; strata: the shard folder with a first shard in it)
+extra_complete() {
+  # extra_files="..." from extra_hf=, landed in extra_dir (default fetch_dir), checked against extra_bytes="..."
+  [ -n "$extra_files" ] || return 0
+  local_d=${extra_dir:-$fetch_dir}
+  i=1
+  for f in $extra_files; do
+    want=$(printf '%s\n' $extra_bytes | sed -n "${i}p")
+    p=$local_d/$(basename "$f")
+    [ -f "$p" ] && { [ -z "$want" ] || [ "$(stat -c %s "$p")" = "$want" ]; } || return 1
+    i=$((i+1))
+  done
+  return 0
+}
+
 complete() {
   # the recipe's bytes="..." against what is on disk: a half-downloaded file is not a model, and curl writes straight
   # to the destination, so a stopped fetch leaves a shorter file that would otherwise read as present
+  extra_complete || return 1
   [ -n "$bytes" ] || return 0
   d=${fetch_dir:-}
   [ -n "$d" ] || case "$engine" in              # the same default load() applies
@@ -214,9 +238,33 @@ complete() {
   return 0
 }
 
+links_ok() {
+  # links="target=>name ..." beside the fetched files: the target must exist and the name must resolve
+  [ -n "$links" ] || return 0
+  for spec in $links; do
+    [ -e "${spec%%=>*}" ] && [ -e "$fetch_dir/${spec#*=>}" ] || return 1
+  done
+  return 0
+}
+
+ensure_links() {
+  [ -n "$links" ] || return 0
+  mkdir -p "$fetch_dir"
+  for spec in $links; do
+    target=${spec%%=>*}; name=${spec#*=>}; dst=$fetch_dir/$name
+    [ -e "$target" ] || { echo "llm: $1 — linked file missing: $target" >&2; return 1; }
+    if [ -L "$dst" ] && [ "$(readlink "$dst")" = "$target" ]; then continue; fi
+    if [ -e "$dst" ] && [ ! -L "$dst" ]; then continue; fi
+    ln -sfn "$target" "$dst" || return 1
+    echo "llm: $1 — linked $dst -> $target"
+  done
+}
+
 present() {
+  links_ok || return 1
   case "$engine" in
     llama)  [ -f "$model" ] && { [ -z "$mmproj" ] || [ -f "$mmproj" ]; } && complete ;;
+    radiance) [ -f "$model" ] && complete ;;
     # strata: the shard set (-0000N-of-0000M), or the single .gguf a one-file model ships (Gyro: weights and the
     # n-gram table in one file, no shard suffix).  Same test as strata's own find_single().
     strata)
@@ -235,6 +283,7 @@ state() {
 }
 
 fetch_it() {
+  [ "$engine" = "radiance" ] && { command -v docker >/dev/null 2>&1 || { echo "llm: $1 needs docker for radiance" >&2; return 1; }; }
   [ -n "$hf" ] || { echo "llm: $1 has no hf=, so it cannot download it; put the files in $model" >&2; return 1; }
   mkdir -p "$fetch_dir"
   i=1
@@ -251,6 +300,31 @@ fetch_it() {
     fi
     i=$((i+1))
   done
+  if [ -n "$extra_files" ]; then
+    [ -n "$extra_hf" ] || { echo "llm: $1 has extra_files= but no extra_hf=" >&2; return 1; }
+    local_d=${extra_dir:-$fetch_dir}; mkdir -p "$local_d"
+    i=1
+    for f in $extra_files; do
+      out=$local_d/$(basename "$f")
+      want=$(printf '%s\n' $extra_bytes | sed -n "${i}p")
+      if [ -f "$out" ] && { [ -z "$want" ] || [ "$(stat -c %s "$out")" = "$want" ]; }; then
+        i=$((i+1)); continue
+      fi
+      echo "llm: $1 — $extra_hf/$f"
+      curl -fL -C - --retry 5 --retry-delay 5 -o "$out" "https://huggingface.co/$extra_hf/resolve/main/$f" || return 1
+      if [ -n "$want" ] && [ "$(stat -c %s "$out")" != "$want" ]; then
+        echo "llm: $out is $(stat -c %s "$out") bytes, expected $want" >&2; return 1
+      fi
+      i=$((i+1))
+    done
+  fi
+  ensure_links "$1"
+  if [ "$engine" = "radiance" ] && [ -n "$radiance_image" ]; then
+    if ! docker image inspect "$radiance_image" >/dev/null 2>&1; then
+      echo "llm: $1 — pulling Docker image $radiance_image"
+      docker pull "$radiance_image" || return 1
+    fi
+  fi
 }
 
 prune_it() {
@@ -264,6 +338,18 @@ prune_it() {
   elif [ -e "$model" ]; then
     total=$(du -sb "$model" 2>/dev/null | cut -f1); list=$model
   fi
+  if [ -n "$extra_files" ]; then
+    local_d=${extra_dir:-$fetch_dir}
+    for f in $extra_files; do
+      p=$local_d/$(basename "$f")
+      [ -f "$p" ] || continue
+      total=$((total + $(stat -c %s "$p"))); list="$list $p"
+    done
+  fi
+  for spec in $links; do
+    p=$fetch_dir/${spec#*=>}
+    [ -L "$p" ] && list="$list $p"
+  done
   if [ -z "$list" ]; then echo "llm: $1 — nothing on disk"; return 0; fi
   echo "llm: $1 — $(human "$total") in:$list"
   if [ "$ASSUME" != "1" ]; then echo "      nothing deleted; add --yes"; return 0; fi
@@ -306,7 +392,7 @@ write_one_profile() {
   dir=$OMP_PROFILES_DIR/$prof/agent
   mkdir -p "$dir"
   case "$engine" in
-    strata) in_img=", image"; [ "${vision:-on}" = "off" ] && in_img="" ;;
+    strata|radiance) in_img=", image"; [ "${vision:-on}" = "off" ] && in_img="" ;;
     *)      in_img=""; [ -n "${mmproj:-}" ] && in_img=", image" ;;
   esac
   maxtok=32768
@@ -371,6 +457,9 @@ monitor_port() {   # $1 port
     # Strata ships its own full-screen monitor; delegate rather than reimplement its telemetry.
     exec "$STRATA" monitor --url "http://127.0.0.1:$port"
   fi
+  if [ "$engine" = "radiance" ]; then
+    exec docker logs -f --tail 50 "radiance-llm-$name"
+  fi
   # llama.cpp: charted panels drawn by llm-monitor, which needs python3 for the TUI and for parsing /slots.
   if command -v llm-monitor >/dev/null 2>&1; then
     exec llm-monitor --port "$port" --name "$name"
@@ -389,6 +478,9 @@ stop_all() {
   pkill -x llama-server 2>/dev/null || true
   pkill -x strata-nemochonk 2>/dev/null || true
   pkill -x strata-glimmer 2>/dev/null || true
+  if command -v docker >/dev/null 2>&1; then
+    for c in $(docker ps -aq --filter "name=radiance-llm-" 2>/dev/null); do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  fi
   [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
   clear_state
   for i in $(seq 1 20); do port_busy "$PORT" || break; sleep 1; done
@@ -428,10 +520,10 @@ case "$cmd" in
   ""|list|ls)
     printf '\n%-10s %-7s %-7s %-6s %s\n' NAME ENGINE CTX KV STATE
     for n in $(names); do
-      ( about=""; engine="?"; model=""; ctx=""; kv=""; hf=""; files=""
+      ( about=""; engine="?"; model=""; ctx=""; kv=""; hf=""; files=""; fetch_dir=""; links=""
         . "$RECIPES/$n.conf"
         case "$engine" in
-          llama|strata) s=$(present && echo ok || { [ -n "$hf" ] && echo "missing (llm fetch $n)" || echo "MISSING (no hf=)"; }) ;;
+          llama|strata|radiance) s=$(present && echo ok || { [ -n "$hf" ] && echo "missing (llm fetch $n)" || echo "MISSING (no hf=)"; }) ;;
           *)      s="no engine" ;;
         esac
         printf '%-10s %-7s %-7s %-6s %s\n' "$n" "$engine" "$ctx" "$kv" "$s — $about"
@@ -757,7 +849,9 @@ PY
             echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --vram-reserve-mib $reserve --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
           fi
         else
-          echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto$([ -n "$drafting" ] && echo " --drafting $drafting") --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+          custom_opt=""
+          [ -n "$strata_label" ] && custom_opt=" --custom-label $strata_label"
+          echo "    would first: $STRATA launch --model-path $model$custom_opt --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto$([ -n "$drafting" ] && echo " --drafting $drafting") --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
         fi
       fi
       echo "    then: $STRATA serve --profile $CFG --host 127.0.0.1 --port $PORT"
@@ -774,7 +868,9 @@ PY
                  --port "$PORT" --vram-reserve-mib "$reserve" --no-tui --yes
         fi
       else
-        set -- --model-path "$model" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
+        set -- --model-path "$model"
+        [ -n "$strata_label" ] && set -- "$@" --custom-label "$strata_label"
+        set -- "$@" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
                --port "$PORT" --set "vram-reserve-mib=$reserve" --set STRATA_PREFILL_CPU_SHARE=auto --no-tui --yes
         [ -n "$drafting" ] && set -- "$@" --drafting "$drafting"
       fi
@@ -870,6 +966,47 @@ PYCONF
     ram_watchdog $$
     exec "$STRATA" serve --profile "$CFG" --host 127.0.0.1 --port "$PORT"
     ;;
+  radiance)
+    : "${radiance_config:?llm: $cmd.conf has no radiance_config}"
+    [ -f "$radiance_config" ] || { echo "llm: radiance config not found: $radiance_config" >&2; exit 1; }
+    [ "$PORT" = "8080" ] || { echo "llm: engine=radiance uses the port in $radiance_config (8080)" >&2; exit 2; }
+    command -v docker >/dev/null 2>&1 || { echo "llm: engine=radiance needs docker" >&2; exit 1; }
+    set -- docker run --rm --name "radiance-llm-$cmd" --network host \
+      --device /dev/kfd --device /dev/dri --ulimit memlock=-1 --shm-size=8g --security-opt seccomp=unconfined \
+      -v "$(dirname "$model"):/models:ro" -v "$radiance_config:/cfg.yaml:ro" \
+      "$radiance_image" --config /cfg.yaml
+    if [ "$PRINT" = "1" ]; then
+      echo "llm: $cmd | port $PORT — this is what would run:"
+      printf '  '; printf '%s ' "$@" | sed "s|$HOME|~|g"; echo; exit 0
+    fi
+    if ! docker image inspect "$radiance_image" >/dev/null 2>&1; then
+      echo "llm: $cmd — pulling Docker image $radiance_image" >&2
+      docker pull "$radiance_image" >&2 || { echo "llm: could not pull $radiance_image" >&2; exit 1; }
+    fi
+    write_profile "$cmd"
+    mkdir -p "$STATE_DIR"
+    log=$STATE_DIR/$cmd.log
+    if [ "$DETACHED" = "1" ]; then
+      nohup "$@" >>"$log" 2>&1 &
+      bgpid=$!
+      ram_watchdog "$bgpid"
+      i=0
+      while [ $i -lt 300 ]; do
+        curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
+        kill -0 "$bgpid" 2>/dev/null || { echo "llm: $cmd died during startup — $log" >&2; tail -5 "$log" >&2; exit 1; }
+        sleep 1; i=$((i+1))
+      done
+      [ $i -lt 300 ] || { echo "llm: $cmd did not answer on $PORT within 300s — $log" >&2; exit 1; }
+      printf '%s\t%s\t%s\t%s\n' "$cmd" "$bgpid" radiance "$model" > "$(state_file "port-$PORT")"
+      echo "llm: $cmd | port $PORT — running detached (pid $bgpid), log $log"
+      echo "     llm stop to end it, llm monitor to watch it"
+      exit 0
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$cmd" "$$" radiance "$model" > "$(state_file "port-$PORT")"
+    echo "llm: $cmd | ctx $CTX | vision $vision | radiance $radiance_image | port $PORT — Ctrl+C stops it"
+    ram_watchdog $$
+    exec "$@"
+    ;;
   *)
-    echo "llm: $cmd.conf has engine='$engine'; use llama or strata" >&2; exit 2 ;;
+    echo "llm: $cmd.conf has engine='$engine'; use llama, strata or radiance" >&2; exit 2 ;;
 esac

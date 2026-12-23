@@ -54,6 +54,7 @@
 #                                        #   has no thinking to select.  unset takes the launcher's DEFAULT_THINKING
 #   vision=gpu                           (strata) gpu | cpu | off
 #   reserve=2048                         (strata) MiB of VRAM kept for the desktop
+#   drafting=dflash2                     (strata) auto | mtp | dflash2 | off: which drafter the run config uses
 #   experts=auto                         (strata) auto | mmap | resident: how the experts the GPU does not hold are
 #                                        kept.  mmap reads them through the OS page cache; resident copies them into
 #                                        RAM once.  Strata's own auto picks resident whenever the pack's arena fits
@@ -178,7 +179,7 @@ EOF
 
 load() {
   about=""; engine=""; model=""; ctx=""; kv=""; llama_dir=""; template=""; mmproj=""; args=""; flags=""
-  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; kv_swa=""; prefill_chunk=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; hf=""; files=""; bytes=""; fetch_dir=""
+  mtp=0; mtp_n=""; draft=""; draft_n=""; draft_kv=""; kv_swa=""; prefill_chunk=""; loop=""; loop_file=""; loop_cd=""; engine_env=""; think=""; thinking=""; profiles=""; vision=""; reserve=""; experts=""; strata_config=""; strata_family=""; strata_build=""; drafting=""; hf=""; files=""; bytes=""; fetch_dir=""
   . "$RECIPES/$1.conf"
   [ -n "$engine_env" ] && export $engine_env
   [ -n "$MODEL" ] && model=$MODEL
@@ -647,9 +648,9 @@ case "$engine" in
       # model folder it accepts (2026-12-09: `strata launch --model-path` refused models/qwen4 because it holds two
       # models), and it rebuilds a pack that did not change.  A vision change still goes through setup, because it
       # rewrites the vision block's exe and mmproj.
-      python3 - "$CFG" "$CTX" "$KV" "$vision" "$PRINT" "$kv_swa" "$prefill_chunk" "$mtp" <<'PY' || setup=1
+      python3 - "$CFG" "$CTX" "$KV" "$vision" "$PRINT" "$kv_swa" "$prefill_chunk" "$mtp" "$reserve" "$drafting" <<'PY' || setup=1
 import json, sys
-cfg, ctx, kv, vision, print_mode, kv_swa, prefill_chunk, mtp = sys.argv[1:9]
+cfg, ctx, kv, vision, print_mode, kv_swa, prefill_chunk, mtp, reserve, drafting = sys.argv[1:11]
 c = json.load(open(cfg))
 args = [str(a) for a in (c.get("args") or [])]
 def val(flag):
@@ -704,6 +705,22 @@ else:
     for flag, want in (("--max-context", ctx), ("--kv", kv)):
         if val(flag) != want:
             setf(flag, want); changed = True
+    if reserve and val("--vram-reserve-mib") != reserve:
+        setf("--vram-reserve-mib", reserve); changed = True
+        ua = [str(x) for x in (c.get("user_args") or [])]
+        out = []; i = 0; seen = False
+        while i < len(ua):
+            if ua[i] == "--vram-reserve-mib":
+                out += [ua[i], reserve]; seen = True
+                i += 1
+                if i < len(ua) and not ua[i].startswith("--"): i += 1
+                continue
+            out.append(ua[i]); i += 1
+        if not seen:
+            out += ["--vram-reserve-mib", reserve]
+        c["user_args"] = out
+    if drafting and str(c.get("drafting") or "") != drafting:
+        c["drafting"] = drafting; changed = True
     if bool((c.get("vision") or {}).get("gpu")) != (vision == "gpu"):
         sys.exit(1)
 if changed and print_mode == "1":
@@ -716,6 +733,8 @@ if changed and print_mode == "1":
         what = f"--ctx {ctx}"
     else:
         what = f"--max-context {ctx} --kv {kv}"
+        if reserve: what += f" --vram-reserve-mib {reserve}"
+        if drafting: what += f" drafting {drafting}"
     print(f"    would update {cfg}: {what}")
 elif changed:
     c["args"] = args
@@ -728,7 +747,7 @@ PY
       if [ -n "$kv_swa" ] || [ -n "$prefill_chunk" ]; then
         echo "llm: $cmd | strata | ctx $CTX | kv $KV | kv-swa ${kv_swa:-auto} | chunk ${prefill_chunk:-auto} | vision $vision | mtp $mtp | config $strata_config"
       else
-        echo "llm: $cmd | strata | ctx $CTX | kv $KV | vision $vision | reserve ${reserve} MiB | experts $experts | config $strata_config"
+        echo "llm: $cmd | strata | ctx $CTX | kv $KV | vision $vision | reserve ${reserve} MiB | experts $experts$([ -n "$drafting" ] && echo " | drafting $drafting") | config $strata_config"
       fi
       if [ "$setup" = "1" ]; then
         if [ -n "$strata_family" ]; then
@@ -738,7 +757,7 @@ PY
             echo "    would first: $STRATA launch --family $strata_family --model $strata_build --context $CTX --vision $vision --parallel 1 --vram-reserve-mib $reserve --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
           fi
         else
-          echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
+          echo "    would first: $STRATA launch --model-path $model --context $CTX --kv $KV --vision $vision --parallel 1 --set vram-reserve-mib=$reserve --set STRATA_PREFILL_CPU_SHARE=auto$([ -n "$drafting" ] && echo " --drafting $drafting") --mtp $([ "$mtp" = 1 ] && echo on || echo off) --no-tui --yes (then --stop)"
         fi
       fi
       echo "    then: $STRATA serve --profile $CFG --host 127.0.0.1 --port $PORT"
@@ -757,6 +776,7 @@ PY
       else
         set -- --model-path "$model" --context "$CTX" --kv "$KV" --vision "$vision" --parallel 1 \
                --port "$PORT" --set "vram-reserve-mib=$reserve" --set STRATA_PREFILL_CPU_SHARE=auto --no-tui --yes
+        [ -n "$drafting" ] && set -- "$@" --drafting "$drafting"
       fi
       [ "$mtp" = "1" ] && set -- "$@" --mtp on || set -- "$@" --mtp off
       "$STRATA" launch "$@" >/dev/null
@@ -770,9 +790,9 @@ PY
     # answers over it.  Both go into user_args too: every serve, setup run and app start merges those over args, so a
     # later setup cannot undo them.  The mode is renamed in place rather than added, because a config holding both
     # --resident-experts and --mmap-experts runs the resident one.
-    python3 - "$CFG" "$reserve" "$experts" "$CTX" "$KV" "$kv_swa" "$prefill_chunk" "$vision" "$mtp" <<'PYCONF'
+    python3 - "$CFG" "$reserve" "$experts" "$CTX" "$KV" "$kv_swa" "$prefill_chunk" "$vision" "$mtp" "$drafting" <<'PYCONF'
 import json, sys
-path, reserve, experts, ctx, kv, kv_swa, prefill_chunk, vision, mtp = sys.argv[1:10]
+path, reserve, experts, ctx, kv, kv_swa, prefill_chunk, vision, mtp, drafting = sys.argv[1:11]
 def _groups(argv):
     """An argument list as groups: a flag and the values after it (--flag VALUE), so a group can be replaced whole."""
     out = []
@@ -822,6 +842,8 @@ if experts != "auto":
 cfg["args"] = args
 cfg["user_args"] = [t for g in mine for t in g] + ["--vram-reserve-mib", reserve]
 cfg["args_written"] = list(args)
+if drafting:
+    cfg["drafting"] = drafting
 json.dump(cfg, open(path, "w"), indent=1)
 PYCONF
     write_profile "$cmd"

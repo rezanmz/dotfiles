@@ -1,0 +1,27 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+  log: info
+memory:
+  host-mib: 20480
+  host-floor-mib: 4096
+  gpu-memory-mib: 13824
+cards: [0]
+models:
+  swift-qwen4:
+    aliases: [swift-qwen4-35b-a3b]
+    model: /models/swift-qwen4-iq4r-v4-df2.rad
+    tp: 1
+    max-model-len: 524288
+    max-num-seqs: 1
+    kv-cache-dtype: i8
+    kv-streaming: 49152
+    kv-host-tokens: 524288
+    ngram-placement: disk
+    vision-tower-placement: ram
+    host-pool-mib: 11264
+    checkpoint-slots: 16
+    num-speculative-tokens: 3
+    reasoning-effort: xhigh
+    reasoning-effort-map: "max=xhigh,off=none,medium=high,auto=high"
+    preload: true

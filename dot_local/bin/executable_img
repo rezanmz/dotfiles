@@ -41,6 +41,7 @@ set -euo pipefail
 RECIPES=${IMG_RECIPES:-$HOME/.local/share/img/recipes}
 SD_DIR=${SD_DIR:-$HOME/.local/opt/sdcpp-vk}
 ENHANCER=${ENHANCER:-swift-qwen4-uncensored}
+IMG_TMP=""
 
 die() { echo "img: $*" >&2; exit 2; }
 
@@ -243,7 +244,8 @@ generate() {
   umask 077
   local tmp
   tmp=$(mktemp -d /dev/shm/img.XXXXXX)
-  trap 'rm -rf "$tmp"' EXIT INT TERM
+  IMG_TMP=$tmp
+  trap 'rm -rf "${IMG_TMP:-}"' EXIT INT TERM
 
   if [ "$ENHANCE" = 1 ]; then
     enhance_prompt "$PROMPT" "$tmp"

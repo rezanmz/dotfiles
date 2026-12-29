@@ -1,52 +1,46 @@
 #!/bin/sh
-# Qwen-Image-2.1-Turbo — text-to-image on the RX 9070 XT, via stable-diffusion.cpp (Vulkan).
+# Qwen-Image-2.1-Turbo (uncensored) — private text-to-image on the RX 9070 XT,
+# via stable-diffusion.cpp (Vulkan / RADV GFX1201).
 #
-# Weights: abenzerps/Qwen-Image-2.1-Turbo-Quantized (Q4_K_M GGUF), Qwen3-VL-8B text
-# encoder (Q4_K_M GGUF), qwen_image_2.1 VAE. Base model Qwen/Qwen-Image-2.1-Turbo, 7B,
-# 8-step turbo. The publisher states the base model has no built-in safety filter.
+# Weights (~/models/qwen-img):
+#   qwen-image-2.1-turbo-Q8_0.gguf              abenzerps/Qwen-Image-2.1-Turbo-Quantized,
+#                                               7.7 GB, LPIPS 0.035 vs BF16 (Q4_K_M: 0.165)
+#   Qwen-Image-2.1-Turbo-Uncensored-Q8_0.gguf    AtomicChat: Qwen3-VL-8B-Instruct with the
+#                                               refusal direction projected out (chat refusals
+#                                               88.9% -> 1.2%, MMLU unchanged). Drop-in --llm.
+#   vae/qwen_image_2.1_vae_bf16.safetensors      Qwen-Image-2.1 VAE (Comfy-Org)
+# Base model Qwen/Qwen-Image-2.1-Turbo (7B, 8 steps, CFG 1) ships no filter. The uncensored
+# encoder stops prompt softening; the pipeline draws adult nudity (tested 2026-12-29).
 #
-# Measured 2026-11-12 (sd.cpp master-1086-465adf3, Vulkan RADV GFX1201, 16 GB):
-#   1024x1024, 8 steps ................ 16.6 s wall
-#       text encode 1.01 s + sampling 13.29 s + VAE decode 2.24 s (+ ~0.1 s misc)
-#   2048x2048, 8 steps ................ 106.7 s wall (real 1m47.5s)
-#       text encode 1.26 s + sampling 91.93 s + VAE decode 13.48 s
+# Measured 2026-12-29 (sd.cpp master-1352-400a530, Vulkan, 16 GB card, 30 GB RAM):
+#   1024x1024, 8 steps ....... 12.5 s wall (text encode 1.6 s + sampling 9.5 s + VAE 0.8 s)
+#   peak VRAM ................ 9.3 GB (diffusion 7.3 GB; encoder 7.7 GB not resident with it)
 #
-# Note on "s/it": sd.cpp's progress bar prints a per-step figure that is NOT the
-# whole-sampling average. At 2048 it displayed 1.45 s/it while sampling actually took
-# 91.93 s for 8 steps, i.e. ~11.5 s/it. The wall-clock total and the per-phase lines
-# ("sampling completed, taking N s") are the trustworthy numbers; the bar is not.
-# 2048 costs ~7x the sampling time of 1024 (4x pixels, bigger attention and VAE).
+# SAMPLING: 8 steps with the model's OWN sigma schedule (--sigmas qwen-image-2.1-turbo).
+# Do not substitute a plain KSampler schedule: the publisher warns it over-iterates.
+# CFG 1.0 makes negative prompts a no-op; no Turbo/Lightning LoRA needed.
 #
-# WHY VULKAN, NOT ROCm: the prebuilt ROCm sd-cli needs system ROCm (libhipblas.so.3);
-# this box has no ROCm runtime installed — llama.cpp only works because it ships its
-# own libs. Vulkan needs nothing extra and sees the 9070 XT as
-# "AMD Radeon RX 9070 XT (RADV GFX1201) | fp16: dot2 | bf16: 1 | coopmat".
-#
-# SAMPLING: 8 steps with the model's OWN sigma schedule. Do not substitute
-# "--steps 8" on a normal KSampler-style schedule — the publisher and sd.cpp both warn
-# that the plain schedule does not reproduce turbo. The preset is
-#   1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0
-# CFG 1.0 makes negative prompts a no-op. Euler. Do not add a Turbo/Lightning LoRA;
-# the checkpoint already is the turbo build.
-#
-# MEMORY: model files total ~9.1 GiB but that is not total VRAM use. The Qwen-Image-2.1
-# prefix cache is the hidden cost: at default f32 it reserves ~4 GiB per condition
-# (~4 KiB/token at 4096 tokens). If a run dies with OOM, lower CTX-side pressure with
-# PREFIX= q8_0 (~1.06 GiB) or q4_0 (~0.56 GiB), or drop resolution. --offload-to-cpu
-# is available and slower.
+# PRIVACY: nothing is written to disk. sd-cli renders into /dev/shm (tmpfs), mpv shows the
+# image, and the file is deleted when mpv closes. --disable-image-metadata is always on, so
+# the PNG carries no prompt, seed or generator strings. A persistent copy exists only when
+# you pass -o/--output. A prompt typed at the `prompt:` prompt (or piped) never enters
+# shell history; an inline -p can be hidden by prefixing the command with a space (zsh sets
+# HIST_IGNORE_SPACE in ~/.zshrc).
 #
 # USAGE
-#   qwenimg -p "your prompt"                  -> ~/images/qwen/<seed>.png
-#   qwenimg -p "..." -o out.png -W 2048 -H 2048
-#   SEED=1234 qwenimg -p "..."                -> reproducible
-#   PREFIX=q8_0 qwenimg -p "..."              -> smaller prefix cache
+#   qwenimg                          # prompt from tty/stdin, view in mpv, discard on close
+#   qwenimg -p "..."                 # same, prompt inline
+#   qwenimg -p "..." -o out.png      # save to out.png; no viewer, not deleted
+#   qwenimg -p "..." -W 1024 -H 1536 # portrait
+#   SEED=1234 qwenimg -p "..."       # reproducible
+#   PREFIX=q8_0 qwenimg -p "..."     # smaller prefix cache (default: sd.cpp auto)
+#   VIEWER=true qwenimg -p "..."     # render, discard silently (no viewer)
 #
-# Env: W (1024), H (1024), SEED (random), PREFIX (unset = sd.cpp default), STEPS (8),
-#      CFG (1.0), OUTDIR (~/images/qwen), OFFLOAD (0), SD_DIR
+# Env: W (1024), H (1024), SEED (random), PREFIX (auto), STEPS (8), CFG (1.0),
+#      OFFLOAD (0), VIEWER (mpv), SD_DIR, MODELS. Any other args go to sd-cli.
 set -e
 SD_DIR=${SD_DIR:-$HOME/.local/opt/sdcpp-vk}
 MODELS=${MODELS:-$HOME/models/qwen-img}
-OUTDIR=${OUTDIR:-$HOME/images/qwen}
 
 W=${W:-1024}
 H=${H:-1024}
@@ -54,24 +48,61 @@ STEPS=${STEPS:-8}
 CFG=${CFG:-1.0}
 SEED=${SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
 
-mkdir -p "$OUTDIR"
-OUT=${OUT:-$OUTDIR/$SEED.png}
-
-# -p is mandatory; everything else has a default.
-if [ $# -eq 0 ]; then
-  echo "qwenimg: need at least a prompt, e.g." >&2
-  echo "  qwenimg -p \"a red ceramic cup on a wooden table\"" >&2
-  exit 2
-fi
-
 extra=""
-[ -n "$PREFIX" ] && extra="--model-args qwen_image_2_1_prefix_cache_type=$PREFIX"
+[ -n "${PREFIX:-}" ] && extra="--model-args qwen_image_2_1_prefix_cache_type=$PREFIX"
 [ "${OFFLOAD:-0}" = "1" ] && extra="$extra --offload-to-cpu"
 
-exec "$SD_DIR/sd-cli" \
-  --diffusion-model "$MODELS/qwen-image-2.1-turbo-Q4_K_M.gguf" \
+save=""
+prompt_given=""
+for a in "$@"; do
+  case "$a" in
+    -o|--output|--output=*) save=1 ;;
+    -p|--prompt|--prompt=*|--prompt-file|--prompt-file=*) prompt_given=1 ;;
+  esac
+done
+
+# No prompt supplied: read it from the tty or piped stdin (keeps it out of argv/history).
+if [ -z "$prompt_given" ]; then
+  if [ -t 0 ]; then
+    printf 'prompt: ' >&2
+    IFS= read -r prompt || exit 2
+  else
+    prompt=$(cat)
+  fi
+  [ -n "$prompt" ] || { echo "qwenimg: empty prompt" >&2; exit 2; }
+  set -- "$@" -p "$prompt"
+fi
+
+if [ -n "$save" ]; then
+  exec "$SD_DIR/sd-cli" \
+    --diffusion-model "$MODELS/qwen-image-2.1-turbo-Q8_0.gguf" \
+    --vae "$MODELS/vae/qwen_image_2.1_vae_bf16.safetensors" \
+    --llm "$MODELS/Qwen-Image-2.1-Turbo-Uncensored-Q8_0.gguf" \
+    --sigmas qwen-image-2.1-turbo --steps "$STEPS" --cfg-scale "$CFG" --sampling-method euler \
+    --width "$W" --height "$H" --seed "$SEED" \
+    --disable-image-metadata $extra "$@"
+fi
+
+umask 077
+tmp=$(mktemp -d /dev/shm/qwenimg.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+out="$tmp/$SEED.png"
+
+"$SD_DIR/sd-cli" \
+  --diffusion-model "$MODELS/qwen-image-2.1-turbo-Q8_0.gguf" \
   --vae "$MODELS/vae/qwen_image_2.1_vae_bf16.safetensors" \
-  --llm "$MODELS/Qwen3VL-8B-Instruct-Q4_K_M.gguf" \
+  --llm "$MODELS/Qwen-Image-2.1-Turbo-Uncensored-Q8_0.gguf" \
   --sigmas qwen-image-2.1-turbo --steps "$STEPS" --cfg-scale "$CFG" --sampling-method euler \
   --width "$W" --height "$H" --seed "$SEED" \
-  -o "$OUT" $extra "$@"
+  --disable-image-metadata -o "$out" $extra "$@"
+
+viewer=${VIEWER:-mpv}
+if [ "$viewer" = "true" ]; then
+  :
+elif [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || ! command -v "$viewer" >/dev/null 2>&1; then
+  echo "qwenimg: no viewer/display, image discarded (use -o FILE to save)" >&2
+elif [ "$(basename "$viewer")" = mpv ]; then
+  "$viewer" --no-config --force-window=yes --image-display-duration=inf --title=qwenimg -- "$out"
+else
+  "$viewer" "$out"
+fi

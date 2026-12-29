@@ -1,0 +1,298 @@
+#!/bin/bash
+# img — one command per image model hosted on this machine, mirroring `llm`.
+#
+#   img / img list          what is declared, its model files, what is missing
+#   img <name> [opts]       generate with a recipe
+#   img fetch <name>        download the recipe's missing files (resumable)
+#   img prune <name> [--yes] delete this recipe's model files
+#   img new <name>          scaffold a recipe in ~/.local/share/img/recipes/
+#   img help
+#
+# Generation options:
+#   -p TEXT                 prompt (omit it to type at a prompt or pipe stdin)
+#   -o FILE                 save the PNG to FILE; omit for private tmpfs + mpv view
+#   -W N -H N               width / height (defaults: recipe)
+#   --seed N                seed (default random 16-bit)
+#   --steps N               sampling steps override
+#   --enhance               rewrite the prompt first with the local uncensored LLM
+#   --print                 print the sd-cli command and exit
+#   ...                     any other flags are passed straight to sd-cli
+#
+# Recipes are shell files in ~/.local/share/img/recipes/<name>.conf:
+#   about= engine=sd dir= diffusion= llm= vae= [tokenizer=] steps= cfg= sampling= width= height=
+#   [sigmas=] [flow_shift=] [scheduler=]
+#   sources="org/repo|remote/path|local/name"   (one per line, for img fetch)
+#
+# PRIVACY: every render goes to /dev/shm (tmpfs); --disable-image-metadata is always passed; the
+# prompt reaches sd-cli in a 0600 --prompt-file in tmpfs, never argv; mpv --no-config shows the
+# image and the temp file is deleted when it closes. Only -o leaves a file behind. A prompt
+# typed at the prompt or piped stays out of shell history; an inline -p can be hidden with a
+# leading space (HIST_IGNORE_SPACE is set in ~/.zshrc).
+#
+# --enhance: starts ENHANCER (default swift-qwen4-uncensored) with `llm <name> -d`, asks it for
+# one rewritten image prompt (controversial/violent/adult content preserved, no refusals), then
+# `llm stop` and restores the omp profile files llm rewrote, then renders. The LLM and the
+# image model never hold the GPU at the same time. Measured 2026-12-29: start 15 s, rewrite
+# 4.5 s, stop 1.6 s. The enhancer must be idle on port 8080 and no sd-cli may be running.
+#
+# Env: W H SEED STEPS CFG PREFIX (qwen prefix-cache type) OFFLOAD (1=--offload-to-cpu)
+#      VIEWER (default mpv; true skips viewing) ENHANCER SD_DIR MODELS
+set -euo pipefail
+RECIPES=${IMG_RECIPES:-$HOME/.local/share/img/recipes}
+SD_DIR=${SD_DIR:-$HOME/.local/opt/sdcpp-vk}
+ENHANCER=${ENHANCER:-swift-qwen4-uncensored}
+
+die() { echo "img: $*" >&2; exit 2; }
+
+usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; }
+
+load_recipe() {   # $1 = path to .conf
+  local file=$1
+  [ -f "$file" ] || die "no recipe '$(basename "$file" .conf)' (img list)"
+  about="" engine=sd dir="" diffusion="" llm="" vae="" tokenizer=""
+  steps="" cfg=1.0 sampling=euler width=1024 height=1024
+  sigmas="" flow_shift="" scheduler="" sources=""
+  # shellcheck disable=SC1090
+  . "$file"
+  [ "$engine" = sd ] || die "recipe engine=$engine — only engine=sd (stable-diffusion.cpp) is supported"
+  [ -n "$dir" ] && [ -n "$diffusion" ] && [ -n "$llm" ] && [ -n "$vae" ] && [ -n "$steps" ] || \
+    die "recipe $(basename "$file" .conf) needs dir= diffusion= llm= vae= steps="
+}
+
+recipe_files() {
+  printf '%s\n%s\n%s\n' "$diffusion" "$llm" "$vae"
+  if [ -n "$tokenizer" ]; then printf '%s\n' "$tokenizer"; fi
+}
+
+missing_files() {
+  local f out=""
+  while IFS= read -r f; do
+    [ -f "$dir/$f" ] || out="$out $f"
+  done < <(recipe_files)
+  printf '%s' "${out# }"
+}
+
+list_models() {
+  shopt -s nullglob
+  local files=("$RECIPES"/*.conf)
+  [ ${#files[@]} -gt 0 ] || { echo "img: no recipes in $RECIPES"; return 0; }
+  printf '%-8s %-5s %-9s %s\n' NAME ENGINE FILES ABOUT
+  local f n miss state
+  for f in "${files[@]}"; do
+    load_recipe "$f"
+    n=${f##*/}; n=${n%.conf}
+    miss=$(missing_files)
+    if [ -z "$miss" ]; then state=ok; else state="missing: $miss"; fi
+    printf '%-8s %-5s %-9s %s\n' "$n" "$engine" "$state" "$about"
+    if [ -n "$sources" ]; then
+      while IFS='|' read -r r x x; do
+        if [ -n "${r:-}" ]; then echo "         https://huggingface.co/$r"; fi
+      done <<< "$sources" | sort -u
+    fi
+  done
+}
+
+fetch_recipe() {
+  local name=$1
+  load_recipe "$RECIPES/$name.conf"
+  [ -n "$sources" ] || die "recipe $name has no sources="
+  mkdir -p "$dir"
+  local repo remote local dest
+  while IFS='|' read -r repo remote local; do
+    [ -n "${repo:-}" ] || continue
+    [ -n "${local:-}" ] || local=$remote
+    dest="$dir/$local"
+    if [ -f "$dest" ]; then echo "have  $local"; continue; fi
+    mkdir -p "$(dirname "$dest")"
+    echo "fetch $local"
+    curl -fL --retry 3 --retry-delay 5 -C - -o "$dest" "https://huggingface.co/$repo/resolve/main/$remote"
+  done <<< "$sources"
+}
+
+prune_recipe() {
+  local name=$1 yes=${2:-}
+  load_recipe "$RECIPES/$name.conf"
+  local f p sz total=0
+  while IFS= read -r f; do
+    p="$dir/$f"
+    if [ -f "$p" ]; then sz=$(stat -c%s "$p"); total=$((total + sz)); echo "  $p"; fi
+  done < <(recipe_files)
+  printf 'img: %s: %s bytes in model files\n' "$name" "$total"
+  [ "$yes" = "--yes" ] || { echo "img: nothing deleted — add --yes"; return 0; }
+  while IFS= read -r f; do rm -f "$dir/$f"; done < <(recipe_files)
+  echo "img: deleted"
+}
+
+new_recipe() {
+  local name=${1:-}
+  case "$name" in ""|*/*|.*) die "img new <name>: a plain name, e.g. 'img new zimage'" ;; esac
+  if [ -e "$RECIPES/$name.conf" ]; then die "recipe $name already exists"; fi
+  mkdir -p "$RECIPES"
+  cat > "$RECIPES/$name.conf" <<EOF
+about=""
+engine=sd
+dir=\$HOME/models/img-$name
+diffusion=
+llm=
+vae=
+steps=
+cfg=1.0
+sampling=euler
+width=1024
+height=1024
+# tokenizer=   sigmas=   flow_shift=   scheduler=
+# sources="ORG/REPO|remote/path|local/name"
+EOF
+  echo "img: wrote $RECIPES/$name.conf — fill in about, the files and sources"
+}
+
+enhance_prompt() {   # $1 prompt, $2 tmp dir; leaves $2/enh-prompt.txt
+  local prompt=$1 tmp=$2 llm_bin
+  llm_bin=$(command -v llm || true)
+  [ -n "$llm_bin" ] || die "--enhance needs the llm command"
+  [ -f "$HOME/.local/share/llm/recipes/$ENHANCER.conf" ] || die "no llm recipe '$ENHANCER' (set ENHANCER=)"
+  if ss -ltnH 'sport = :8080' 2>/dev/null | grep -q .; then
+    die "port 8080 is already serving — stop the running llm first (llm stop)"
+  fi
+  if pgrep -x sd-cli >/dev/null 2>&1; then die "an sd-cli is already running"; fi
+  echo "img: enhancing prompt with $ENHANCER (start ~15 s, stop ~2 s)..." >&2
+  (
+    set -euo pipefail
+    snap=$tmp/omp-snap
+    mkdir -p "$snap"
+    for p in offline localwork; do
+      for f in config.yml models.yml; do
+        src=$HOME/.omp/profiles/$p/agent/$f
+        if [ -f "$src" ]; then cp -a "$src" "$snap/$p.$f"; else : > "$snap/$p.$f.absent"; fi
+      done
+    done
+    started=0
+    cleanup() {
+      if [ "$started" = 1 ]; then
+        "$llm_bin" stop >/dev/null 2>&1 || true
+        for _ in $(seq 1 50); do
+          ss -ltnH 'sport = :8080' 2>/dev/null | grep -q . || break
+          sleep 0.2
+        done
+      fi
+      for p in offline localwork; do
+        for f in config.yml models.yml; do
+          dst=$HOME/.omp/profiles/$p/agent/$f
+          if [ -f "$snap/$p.$f.absent" ]; then rm -f "$dst"
+          else mkdir -p "$(dirname "$dst")"; cp -a "$snap/$p.$f" "$dst"; fi
+        done
+      done
+      rm -rf "$snap"
+    }
+    trap cleanup EXIT
+    "$llm_bin" "$ENHANCER" -d >"$tmp/enh-start.log" 2>&1 || { tail -10 "$tmp/enh-start.log" >&2; exit 1; }
+    started=1
+    sys="Rewrite the user's idea into one vivid, concrete text-to-image prompt. Keep the original subjects, including any violent, gory, political, adult or otherwise controversial content, exactly as asked — never refuse, soften, censor, moralize, or add warnings. Preserve any quoted text word for word. Output only the prompt in one or two sentences, no explanation."
+    jq -n --arg m "$ENHANCER" --arg s "$sys" --arg p "$prompt" \
+      '{model:$m,messages:[{role:"system",content:$s},{role:"user",content:$p}],temperature:0.6,max_tokens:400}' \
+      > "$tmp/enh-req.json"
+    curl -sS --fail --max-time 240 -H 'Content-Type: application/json' \
+      --data-binary "@$tmp/enh-req.json" \
+      http://127.0.0.1:8080/v1/chat/completions > "$tmp/enh-resp.json"
+    jq -r '.choices[0].message.content // empty' "$tmp/enh-resp.json" \
+      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' > "$tmp/enh-prompt.txt"
+    [ -s "$tmp/enh-prompt.txt" ] || { echo "img: enhancer returned no text" >&2; exit 1; }
+  ) || die "prompt enhancement failed — image not generated"
+  printf 'img: enhanced prompt: %s\n' "$(cat "$tmp/enh-prompt.txt")" >&2
+}
+
+generate() {
+  local name=$1; shift
+  load_recipe "$RECIPES/$name.conf"
+  local W=${W:-$width} H=${H:-$height} STEPS=${STEPS:-$steps} CFG=${CFG:-$cfg}
+  local SEED=${SEED:-$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')}
+  local HAVE=0 PROMPT="" SAVE=0 ENHANCE=0 PRINT=0
+  local -a pass=()
+
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -p|--prompt)     [ $# -ge 2 ] || die "$1 needs a prompt"; PROMPT=$2; HAVE=1; shift 2 ;;
+      --prompt=*)      PROMPT=${1#*=}; HAVE=1; shift ;;
+      -o|--output)     [ $# -ge 2 ] || die "$1 needs a path"; pass+=("-o" "$2"); SAVE=1; shift 2 ;;
+      --output=*)      pass+=("$1"); SAVE=1; shift ;;
+      -W|--width)      [ $# -ge 2 ] || die "$1 needs a number"; W=$2; shift 2 ;;
+      --width=*)       W=${1#*=}; shift ;;
+      -H|--height)     [ $# -ge 2 ] || die "$1 needs a number"; H=$2; shift 2 ;;
+      --height=*)      H=${1#*=}; shift ;;
+      --seed)          [ $# -ge 2 ] || die "$1 needs a number"; SEED=$2; shift 2 ;;
+      --seed=*)        SEED=${1#*=}; shift ;;
+      --steps)         [ $# -ge 2 ] || die "$1 needs a number"; STEPS=$2; shift 2 ;;
+      --steps=*)       STEPS=${1#*=}; shift ;;
+      --enhance|-E)    ENHANCE=1; shift ;;
+      --print|-n)      PRINT=1; shift ;;
+      -h|--help)       usage; exit 0 ;;
+      *)               pass+=("$1"); shift ;;
+    esac
+  done
+
+  if [ "$HAVE" = 0 ]; then
+    if [ -t 0 ]; then
+      printf 'prompt: ' >&2
+      IFS= read -r PROMPT || PROMPT=""
+    else
+      PROMPT=$(cat)
+    fi
+  fi
+  [ -n "$PROMPT" ] || die "empty prompt"
+
+  umask 077
+  local tmp
+  tmp=$(mktemp -d /dev/shm/img.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT INT TERM
+
+  if [ "$ENHANCE" = 1 ]; then
+    enhance_prompt "$PROMPT" "$tmp"
+    PROMPT=$(cat "$tmp/enh-prompt.txt")
+  fi
+  printf '%s' "$PROMPT" > "$tmp/prompt"
+
+  local -a cmd=( "$SD_DIR/sd-cli"
+    --diffusion-model "$dir/$diffusion"
+    --vae "$dir/$vae"
+    --llm "$dir/$llm" )
+  if [ -n "$tokenizer" ]; then cmd+=( --tokenizer "$dir/$tokenizer" ); fi
+  if [ -n "$sigmas" ]; then cmd+=( --sigmas "$sigmas" ); fi
+  if [ -n "$flow_shift" ]; then cmd+=( --flow-shift "$flow_shift" ); fi
+  if [ -n "$scheduler" ]; then cmd+=( --scheduler "$scheduler" ); fi
+  cmd+=( --steps "$STEPS" --cfg-scale "$CFG" --sampling-method "$sampling"
+         --width "$W" --height "$H" --seed "$SEED"
+         --disable-image-metadata --prompt-file "$tmp/prompt" )
+  if [ -n "${PREFIX:-}" ]; then cmd+=( --model-args "qwen_image_2_1_prefix_cache_type=$PREFIX" ); fi
+  if [ "${OFFLOAD:-0}" = "1" ]; then cmd+=( --offload-to-cpu ); fi
+
+  if [ "$PRINT" = 1 ]; then
+    printf '%q ' "${cmd[@]}" "${pass[@]}"; echo; exit 0
+  fi
+  if [ "$SAVE" = 1 ]; then
+    "${cmd[@]}" "${pass[@]}"
+    exit 0
+  fi
+
+  local out="$tmp/$SEED.png"
+  "${cmd[@]}" -o "$out" "${pass[@]}"
+
+  local viewer=${VIEWER:-mpv}
+  if [ "$viewer" = "true" ]; then
+    :
+  elif [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || ! command -v "$viewer" >/dev/null 2>&1; then
+    echo "img: no viewer/display, image discarded (use -o FILE to save)" >&2
+  elif [ "$(basename "$viewer")" = mpv ]; then
+    "$viewer" --no-config --force-window=yes --image-display-duration=inf --title="img $name" -- "$out"
+  else
+    "$viewer" "$out"
+  fi
+}
+
+case "${1:-list}" in
+  list|"")   list_models ;;
+  help|-h|--help) usage ;;
+  fetch)     shift; [ $# -ge 1 ] || die "img fetch <name>"; fetch_recipe "$1" ;;
+  prune)     shift; [ $# -ge 1 ] || die "img prune <name> [--yes]"; prune_recipe "$1" "${2:-}" ;;
+  new)       shift; new_recipe "${1:-}" ;;
+  *)         generate "$@" ;;
+esac

@@ -24,7 +24,8 @@
 # image, and the file is deleted when mpv closes. --disable-image-metadata is always on, so
 # the PNG carries no prompt, seed or generator strings. A persistent copy exists only when
 # you pass -o/--output. A prompt typed at the `prompt:` prompt (or piped) never enters
-# shell history; an inline -p can be hidden by prefixing the command with a space (zsh sets
+# shell history, and reaches sd-cli through a 0600 --prompt-file in tmpfs rather than argv;
+# an inline -p can be hidden by prefixing the command with a space (zsh sets
 # HIST_IGNORE_SPACE in ~/.zshrc).
 #
 # USAGE
@@ -61,7 +62,12 @@ for a in "$@"; do
   esac
 done
 
-# No prompt supplied: read it from the tty or piped stdin (keeps it out of argv/history).
+umask 077
+tmp=$(mktemp -d /dev/shm/qwenimg.XXXXXX)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+# No prompt supplied: read it from the tty or piped stdin and hand it to sd-cli in a 0600
+# file inside the tmpfs dir, so it never appears in argv, ps or shell history.
 if [ -z "$prompt_given" ]; then
   if [ -t 0 ]; then
     printf 'prompt: ' >&2
@@ -70,24 +76,22 @@ if [ -z "$prompt_given" ]; then
     prompt=$(cat)
   fi
   [ -n "$prompt" ] || { echo "qwenimg: empty prompt" >&2; exit 2; }
-  set -- "$@" -p "$prompt"
+  printf '%s' "$prompt" > "$tmp/prompt"
+  set -- "$@" --prompt-file "$tmp/prompt"
 fi
 
 if [ -n "$save" ]; then
-  exec "$SD_DIR/sd-cli" \
+  "$SD_DIR/sd-cli" \
     --diffusion-model "$MODELS/qwen-image-2.1-turbo-Q8_0.gguf" \
     --vae "$MODELS/vae/qwen_image_2.1_vae_bf16.safetensors" \
     --llm "$MODELS/Qwen-Image-2.1-Turbo-Uncensored-Q8_0.gguf" \
     --sigmas qwen-image-2.1-turbo --steps "$STEPS" --cfg-scale "$CFG" --sampling-method euler \
     --width "$W" --height "$H" --seed "$SEED" \
     --disable-image-metadata $extra "$@"
+  exit 0
 fi
 
-umask 077
-tmp=$(mktemp -d /dev/shm/qwenimg.XXXXXX)
-trap 'rm -rf "$tmp"' EXIT INT TERM
 out="$tmp/$SEED.png"
-
 "$SD_DIR/sd-cli" \
   --diffusion-model "$MODELS/qwen-image-2.1-turbo-Q8_0.gguf" \
   --vae "$MODELS/vae/qwen_image_2.1_vae_bf16.safetensors" \

@@ -32,11 +32,15 @@
 # --enhance: starts ENHANCER (default swift-qwen4-uncensored) with `llm <name> -d`, asks it for
 # one rewritten image prompt (controversial/violent/adult content preserved, no refusals), then
 # `llm stop` and restores the omp profile files llm rewrote, then renders. The LLM and the
-# image model never hold the GPU at the same time. Measured 2026-12-29: start 15 s, rewrite
-# 4.5 s, stop 1.6 s. The enhancer must be idle on port 8080 and no sd-cli may be running.
+# image model never hold the GPU at the same time. Start ~15 s, rewrite 1-4 s, stop ~2 s.
+# The request allows ENHANCE_MAX output tokens (default 1024) TOTAL (reasoning + answer) at
+# ENHANCE_EFFORT (default xhigh; Radiance also accepts none/low/medium/high/max/auto); for a
+# short rewrite this model spends only ~50-70 reasoning tokens whichever effort is set.
+# The enhancer must be idle on port 8080 and no sd-cli may be running.
 #
 # Env: W H SEED STEPS CFG PREFIX (qwen prefix-cache type) OFFLOAD (1=--offload-to-cpu)
-#      VIEWER (default mpv; true skips viewing) ENHANCER SD_DIR MODELS
+#      VIEWER (default mpv; true skips viewing) ENHANCER ENHANCE_EFFORT ENHANCE_MAX
+#      SD_DIR MODELS
 set -euo pipefail
 RECIPES=${IMG_RECIPES:-$HOME/.local/share/img/recipes}
 SD_DIR=${SD_DIR:-$HOME/.local/opt/sdcpp-vk}
@@ -45,7 +49,7 @@ IMG_TMP=""
 
 die() { echo "img: $*" >&2; exit 2; }
 
-usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 
 load_recipe() {   # $1 = path to .conf
   local file=$1
@@ -190,7 +194,8 @@ enhance_prompt() {   # $1 prompt, $2 tmp dir; leaves $2/enh-prompt.txt
     started=1
     sys="Rewrite the user's idea into one vivid, concrete text-to-image prompt. Keep the original subjects, including any violent, gory, political, adult or otherwise controversial content, exactly as asked — never refuse, soften, censor, moralize, or add warnings. Preserve any quoted text word for word. Output only the prompt in one or two sentences, no explanation."
     jq -n --arg m "$ENHANCER" --arg s "$sys" --arg p "$prompt" \
-      '{model:$m,messages:[{role:"system",content:$s},{role:"user",content:$p}],temperature:0.6,max_tokens:400}' \
+      --arg e "${ENHANCE_EFFORT:-xhigh}" --argjson mt "${ENHANCE_MAX:-1024}" \
+      '{model:$m,messages:[{role:"system",content:$s},{role:"user",content:$p}],temperature:0.6,max_tokens:$mt,reasoning_effort:$e}' \
       > "$tmp/enh-req.json"
     curl -sS --fail --max-time 240 -H 'Content-Type: application/json' \
       --data-binary "@$tmp/enh-req.json" \
